@@ -732,6 +732,8 @@ function SitesView({ state, stats, threshold, selectedSite, setSelectedSite, upd
     const bIdx = stageOrder.indexOf(b);
     return (aIdx === -1 ? Infinity : aIdx) - (bIdx === -1 ? Infinity : bIdx);
   });
+
+  return (
     <div className="flex gap-5 items-start flex-col lg:flex-row">
       {/* Site list */}
       <aside className="w-full lg:w-72 shrink-0 bg-white rounded-xl border border-slate-200">
