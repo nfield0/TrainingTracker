@@ -73,26 +73,34 @@ const EQUIPMENT_QUIZZES = [
 ];
 const DEFAULT_LIBRARY = [...EQUIPMENT_QUIZZES, ...COMMON_QUIZZES];
 
+const DEFAULT_STAGES = [
+  { id: "stage1", name: "Stage 1", color: "#FCE4D6" },
+  { id: "stage2", name: "Stage 2", color: "#D9D9D9" },
+  { id: "stage3", name: "Stage 3", color: "#E4B7E5" },
+  { id: "stage4", name: "Stage 4", color: "#7030A0" },
+  { id: "stage5", name: "Stage 5", color: "#F8CBAD" },
+];
+
 const SEED_SITES = [
-  ["axus", "Axus", "#FCE4D6"],
-  ["3m", "3M", "#FCE4D6"],
-  ["total-packaging", "Total Packaging", "#FCE4D6"],
-  ["hilton", "Hilton", "#D9D9D9"],
-  ["dew-valley", "Dew Valley", "#9DC3E6"],
-  ["cm", "CM", "#9DC3E6"],
-  ["drt", "DRT", "#9DC3E6"],
-  ["ifm", "IFM", "#9DC3E6"],
-  ["pandriks", "Pandriks", "#9DC3E6"],
-  ["kolios", "Kolios", "#9DC3E6"],
-  ["unide", "UNIDE", "#E4B7E5"],
-  ["yaya", "Yaya", "#FFC000"],
-  ["dixon", "Dixon", "#FFC000"],
-  ["jice", "JICE", "#FFC000"],
-  ["leclerc", "Leclerc", "#7030A0"],
-  ["cfuk", "CFUK", "#FFFF00"],
-  ["diageo", "Diageo", "#92D050"],
-  ["saltoki", "Saltoki", "#F8CBAD"],
-  ["asafe", "Asafe", "#000000"],
+  ["axus", "Axus", "#FCE4D6", "stage1"],
+  ["3m", "3M", "#FCE4D6", "stage1"],
+  ["total-packaging", "Total Packaging", "#FCE4D6", "stage1"],
+  ["hilton", "Hilton", "#D9D9D9", "stage2"],
+  ["dew-valley", "Dew Valley", "#9DC3E6", "stage2"],
+  ["cm", "CM", "#9DC3E6", "stage2"],
+  ["drt", "DRT", "#9DC3E6", "stage2"],
+  ["ifm", "IFM", "#9DC3E6", "stage2"],
+  ["pandriks", "Pandriks", "#9DC3E6", "stage2"],
+  ["kolios", "Kolios", "#9DC3E6", "stage2"],
+  ["unide", "UNIDE", "#E4B7E5", "stage3"],
+  ["yaya", "Yaya", "#FFC000", "stage3"],
+  ["dixon", "Dixon", "#FFC000", "stage3"],
+  ["jice", "JICE", "#FFC000", "stage3"],
+  ["leclerc", "Leclerc", "#7030A0", "stage4"],
+  ["cfuk", "CFUK", "#FFFF00", "stage4"],
+  ["diageo", "Diageo", "#92D050", "stage4"],
+  ["saltoki", "Saltoki", "#F8CBAD", "stage5"],
+  ["asafe", "Asafe", "#000000", "stage5"],
 ];
 
 const SEED_PEOPLE = [
@@ -143,11 +151,11 @@ const SEED_TRAINED = [
 ];
 
 function buildSeed() {
-  const sites = SEED_SITES.map(([id, name, color]) => ({
+  const sites = SEED_SITES.map(([id, name, color, stageId]) => ({
     id,
     name,
     color,
-    category: "",
+    stageId,
     components: [
       { ...TRAINED },
       { ...RETRAINING },
@@ -159,7 +167,7 @@ function buildSeed() {
   SEED_TRAINED.forEach(([s, p, date]) => {
     records[key(s, p, "trained")] = { date, score: null };
   });
-  return { sites, people, records, library: DEFAULT_LIBRARY.map((c) => ({ ...c })), settings: { passThreshold: 80 } };
+  return { sites, people, records, library: DEFAULT_LIBRARY.map((c) => ({ ...c })), settings: { passThreshold: 80 }, stages: DEFAULT_STAGES.map((s) => ({ ...s })) };
 }
 
 /* Convert legacy `siteId|personId|compId` records to the new scheme:
@@ -214,8 +222,26 @@ function normalize(s) {
     });
   }
 
+  // Initialize stages if missing
+  if (!Array.isArray(s.stages)) {
+    s.stages = DEFAULT_STAGES.map((st) => ({ ...st }));
+  } else {
+    DEFAULT_STAGES.forEach((st) => {
+      if (!s.stages.some((x) => x.id === st.id)) s.stages.push({ ...st });
+    });
+  }
+
   s.sites.forEach((site) => {
     if (!site.components) site.components = [];
+    // Migrate old category field to stageId
+    if (site.category && !site.stageId) {
+      const categoryStage = s.stages.find((st) => st.name === site.category);
+      site.stageId = categoryStage?.id || s.stages[0]?.id || "stage1";
+      delete site.category;
+    } else if (!site.stageId) {
+      site.stageId = s.stages[0]?.id || "stage1";
+    }
+    
     const trainedIndex = site.components.findIndex((c) => c.id === TRAINED.id);
     if (trainedIndex === -1) {
       site.components.unshift({ ...TRAINED });
@@ -597,6 +623,7 @@ export default function App() {
               ["sites", "Sites"],
               ["quizzes", "Quizzes"],
               ["people", "People"],
+              ["stages", "Stages"],
               ["overview", "Overview"],
             ].map(([id, label]) => (
               <button
@@ -656,6 +683,9 @@ export default function App() {
         {view === "people" && (
           <PeopleView state={state} stats={stats} update={update} />
         )}
+        {view === "stages" && (
+          <StagesView state={state} update={update} />
+        )}
         {view === "overview" && (
           <OverviewView
             state={state}
@@ -685,8 +715,23 @@ function SitesView({ state, stats, threshold, selectedSite, setSelectedSite, upd
   const filtered = state.sites.filter((s) =>
     s.name.toLowerCase().includes(search.toLowerCase())
   );
-
-  return (
+  
+  // Group sites by stage
+  const grouped = filtered.reduce((acc, s) => {
+    const stageId = s.stageId || "uncategorized";
+    if (!acc[stageId]) acc[stageId] = [];
+    acc[stageId].push(s);
+    return acc;
+  }, {});
+  
+  // Sort stages in order
+  const stages = state.stages || [];
+  const stageOrder = stages.map((st) => st.id);
+  const sortedStages = Object.keys(grouped).sort((a, b) => {
+    const aIdx = stageOrder.indexOf(a);
+    const bIdx = stageOrder.indexOf(b);
+    return (aIdx === -1 ? Infinity : aIdx) - (bIdx === -1 ? Infinity : bIdx);
+  });
     <div className="flex gap-5 items-start flex-col lg:flex-row">
       {/* Site list */}
       <aside className="w-full lg:w-72 shrink-0 bg-white rounded-xl border border-slate-200">
@@ -702,26 +747,39 @@ function SitesView({ state, stats, threshold, selectedSite, setSelectedSite, upd
           </button>
         </div>
         <ul className="max-h-[70vh] overflow-y-auto py-1">
-          {filtered.map((s) => {
-            const pct = stats.sitePct[s.id] ?? 0;
-            const active = s.id === selectedSite;
+          {sortedStages.map((stageId) => {
+            const stage = stages.find((st) => st.id === stageId);
+            const stageName = stage?.name || "Uncategorized";
             return (
-              <li key={s.id}>
-                <button
-                  onClick={() => setSelectedSite(s.id)}
-                  className={`w-full text-left px-3 py-2 flex items-center gap-2.5 ${
-                    active ? "bg-slate-100" : "hover:bg-slate-50"
-                  }`}
-                >
-                  <Swatch color={s.color} />
-                  <span className="flex-1 min-w-0">
-                    <span className="block text-sm font-medium truncate">{s.name}</span>
-                    <span className="mt-1 block">
-                      <ProgressBar value={pct} />
-                    </span>
-                  </span>
-                  <span className="text-xs text-slate-400 tabular-nums">{Math.round(pct * 100)}%</span>
-                </button>
+              <li key={stageId}>
+                <div className="px-3 py-2 text-xs font-semibold text-slate-600 bg-slate-50 sticky top-0 z-10">
+                  {stageName}
+                </div>
+                <ul>
+                  {grouped[stageId].map((s) => {
+                    const pct = stats.sitePct[s.id] ?? 0;
+                    const active = s.id === selectedSite;
+                    return (
+                      <li key={s.id}>
+                        <button
+                          onClick={() => setSelectedSite(s.id)}
+                          className={`w-full text-left px-3 py-2 flex items-center gap-2.5 ${
+                            active ? "bg-slate-100" : "hover:bg-slate-50"
+                          }`}
+                        >
+                          <Swatch color={s.color} />
+                          <span className="flex-1 min-w-0">
+                            <span className="block text-sm font-medium truncate">{s.name}</span>
+                            <span className="mt-1 block">
+                              <ProgressBar value={pct} />
+                            </span>
+                          </span>
+                          <span className="text-xs text-slate-400 tabular-nums">{Math.round(pct * 100)}%</span>
+                        </button>
+                      </li>
+                    );
+                  })}
+                </ul>
               </li>
             );
           })}
@@ -740,7 +798,11 @@ function SitesView({ state, stats, threshold, selectedSite, setSelectedSite, upd
             >
               <div className="flex-1 min-w-0">
                 <h2 className="text-lg font-bold truncate">{site.name}</h2>
-                {site.category && <p className="text-xs opacity-80">{site.category}</p>}
+                {site.stageId && (
+                  <p className="text-xs opacity-80">
+                    {state.stages?.find((st) => st.id === site.stageId)?.name || site.stageId}
+                  </p>
+                )}
               </div>
               <button
                 className="rounded-lg px-3 py-1.5 text-sm font-medium bg-white/80 text-slate-800 hover:bg-white"
@@ -863,6 +925,7 @@ function SitesView({ state, stats, threshold, selectedSite, setSelectedSite, upd
         <SiteModal
           mode={siteModal.mode}
           site={siteModal.site}
+          stages={state?.stages || []}
           onClose={() => setSiteModal(null)}
           onSave={(data) => {
             if (siteModal.mode === "add") {
@@ -872,7 +935,7 @@ function SitesView({ state, stats, threshold, selectedSite, setSelectedSite, upd
                   id,
                   name: data.name || "New Site",
                   color: data.color,
-                  category: data.category,
+                  stageId: data.stageId,
                   components: [{ ...TRAINED }, { ...RETRAINING }, ...COMMON_QUIZZES.map((c) => ({ ...c }))],
                 })
               );
@@ -882,7 +945,7 @@ function SitesView({ state, stats, threshold, selectedSite, setSelectedSite, upd
                 const t = d.sites.find((x) => x.id === siteModal.site.id);
                 t.name = data.name;
                 t.color = data.color;
-                t.category = data.category;
+                t.stageId = data.stageId;
               });
             }
             setSiteModal(null);
@@ -948,10 +1011,10 @@ const PALETTE = [
   "#FFC000", "#7030A0", "#FFFF00", "#92D050", "#000000",
 ];
 
-function SiteModal({ mode, site, onClose, onSave, onDelete }) {
+function SiteModal({ mode, site, stages, onClose, onSave, onDelete }) {
   const [name, setName] = useState(site?.name ?? "");
   const [color, setColor] = useState(site?.color ?? "#9DC3E6");
-  const [category, setCategory] = useState(site?.category ?? "");
+  const [stageId, setStageId] = useState(site?.stageId ?? stages[0]?.id ?? "stage1");
   return (
     <Modal title={mode === "add" ? "Add site" : "Edit site"} onClose={onClose}>
       <div className="space-y-4">
@@ -960,13 +1023,18 @@ function SiteModal({ mode, site, onClose, onSave, onDelete }) {
           <input className={input} value={name} onChange={(e) => setName(e.target.value)} autoFocus />
         </div>
         <div>
-          <label className="block text-xs font-medium text-slate-500 mb-1">Category / notes (optional)</label>
-          <input
+          <label className="block text-xs font-medium text-slate-500 mb-1">Stage</label>
+          <select
             className={input}
-            value={category}
-            placeholder="e.g. equipment type, region"
-            onChange={(e) => setCategory(e.target.value)}
-          />
+            value={stageId}
+            onChange={(e) => setStageId(e.target.value)}
+          >
+            {stages.map((s) => (
+              <option key={s.id} value={s.id}>
+                {s.name}
+              </option>
+            ))}
+          </select>
         </div>
         <div>
           <label className="block text-xs font-medium text-slate-500 mb-1">Colour</label>
@@ -999,7 +1067,7 @@ function SiteModal({ mode, site, onClose, onSave, onDelete }) {
             <button className={btnGhost} onClick={onClose}>
               Cancel
             </button>
-            <button className={btnPrimary} onClick={() => onSave({ name, color, category })}>
+            <button className={btnPrimary} onClick={() => onSave({ name, color, stageId })}>
               Save
             </button>
           </div>
@@ -1453,6 +1521,141 @@ function AddQuizTypeModal({ onClose, onAdd }) {
           <button className={btnPrimary} disabled={!name.trim()} onClick={() => onAdd({ name, scored, applyAll })}>
             Add quiz
           </button>
+        </div>
+      </div>
+    </Modal>
+  );
+}
+
+/* ───────────────────────── Overview View ───────────────────────── */
+function StagesView({ state, update }) {
+  const [stageModal, setStageModal] = useState(null); // {mode, stage}
+  
+  return (
+    <div className="bg-white rounded-xl border border-slate-200">
+      <div className="px-5 py-3 border-b border-slate-100 flex items-center justify-between">
+        <h2 className="font-semibold text-slate-800">Stages</h2>
+        <button className={btnPrimary} onClick={() => setStageModal({ mode: "add" })}>
+          + Add stage
+        </button>
+      </div>
+      <div className="overflow-x-auto">
+        <table className="w-full text-sm">
+          <thead>
+            <tr className="text-slate-500 text-left">
+              <th className="px-5 py-2 font-medium">Name</th>
+              <th className="px-3 py-2 font-medium">Color</th>
+              <th className="px-3 py-2 font-medium">Sites</th>
+              <th className="px-3 py-2 font-medium" />
+            </tr>
+          </thead>
+          <tbody>
+            {state.stages.map((stage) => {
+              const siteCount = state.sites.filter((s) => s.stageId === stage.id).length;
+              return (
+                <tr key={stage.id} className="border-t border-slate-50 hover:bg-slate-50/60">
+                  <td className="px-5 py-2.5 font-medium">{stage.name}</td>
+                  <td className="px-3 py-2.5">
+                    <Swatch color={stage.color} size={20} />
+                  </td>
+                  <td className="px-3 py-2.5 text-slate-600">{siteCount}</td>
+                  <td className="px-3 py-2.5 text-right">
+                    <button className={`${btnGhost} text-xs`} onClick={() => setStageModal({ mode: "edit", stage })}>
+                      Edit
+                    </button>
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+
+      {stageModal && (
+        <StageModal
+          mode={stageModal.mode}
+          stage={stageModal.stage}
+          onClose={() => setStageModal(null)}
+          onSave={(data) => {
+            if (stageModal.mode === "add") {
+              update((d) => d.stages.push({ id: uid(), name: data.name || "New stage", color: data.color }));
+            } else {
+              update((d) => {
+                const t = d.stages.find((x) => x.id === stageModal.stage.id);
+                t.name = data.name;
+                t.color = data.color;
+              });
+            }
+            setStageModal(null);
+          }}
+          onDelete={
+            stageModal.mode === "edit"
+              ? () => {
+                  update((d) => {
+                    d.stages = d.stages.filter((x) => x.id !== stageModal.stage.id);
+                    // If there are sites assigned to this stage, move them to the first stage
+                    const firstStage = d.stages[0];
+                    if (firstStage) {
+                      d.sites.forEach((s) => {
+                        if (s.stageId === stageModal.stage.id) s.stageId = firstStage.id;
+                      });
+                    }
+                  });
+                  setStageModal(null);
+                }
+              : null
+          }
+        />
+      )}
+    </div>
+  );
+}
+
+function StageModal({ mode, stage, onClose, onSave, onDelete }) {
+  const [name, setName] = useState(stage?.name ?? "");
+  const [color, setColor] = useState(stage?.color ?? "#9DC3E6");
+  return (
+    <Modal title={mode === "add" ? "Add stage" : "Edit stage"} onClose={onClose}>
+      <div className="space-y-4">
+        <div>
+          <label className="block text-xs font-medium text-slate-500 mb-1">Stage name</label>
+          <input className={input} value={name} onChange={(e) => setName(e.target.value)} autoFocus />
+        </div>
+        <div>
+          <label className="block text-xs font-medium text-slate-500 mb-1">Colour</label>
+          <div className="flex items-center gap-2 flex-wrap">
+            {PALETTE.map((c) => (
+              <button
+                key={c}
+                onClick={() => setColor(c)}
+                className={`h-7 w-7 rounded-md border-2 ${color === c ? "border-slate-900" : "border-slate-200"}`}
+                style={{ backgroundColor: c }}
+              />
+            ))}
+            <input
+              type="color"
+              value={color}
+              onChange={(e) => setColor(e.target.value)}
+              className="h-7 w-9 rounded border border-slate-200 bg-white"
+            />
+          </div>
+        </div>
+        <div className="flex items-center justify-between pt-1">
+          {onDelete ? (
+            <button className={btnDanger} onClick={onDelete}>
+              Delete stage
+            </button>
+          ) : (
+            <span />
+          )}
+          <div className="flex gap-2">
+            <button className={btnGhost} onClick={onClose}>
+              Cancel
+            </button>
+            <button className={btnPrimary} onClick={() => onSave({ name, color })}>
+              Save
+            </button>
+          </div>
         </div>
       </div>
     </Modal>
