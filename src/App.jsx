@@ -313,12 +313,25 @@ const input =
 
 /* ───────────────────────── Main App ───────────────────────── */
 export default function App() {
+  const APP_PASSWORD = "training123";
   const [state, setState] = useState(null);
   const [view, setView] = useState("sites");
   const [selectedSite, setSelectedSite] = useState(null);
   const [saveStatus, setSaveStatus] = useState("idle"); // idle | saving | saved | local
+  const [authUnlocked, setAuthUnlocked] = useState(false);
+  const [passwordInput, setPasswordInput] = useState("");
+  const [authError, setAuthError] = useState("");
   const saveTimer = useRef(null);
   const fileInput = useRef(null);
+
+  const unlockApp = () => {
+    if (passwordInput === APP_PASSWORD) {
+      setAuthUnlocked(true);
+      setAuthError("");
+      return;
+    }
+    setAuthError("Incorrect password. Please try again.");
+  };
 
   const applyLoadedState = useCallback((loaded) => {
     const s = normalize(loaded || buildSeed());
@@ -511,6 +524,42 @@ export default function App() {
     reader.readAsText(f);
     e.target.value = "";
   };
+
+  if (!authUnlocked) {
+    return (
+      <div className="min-h-screen bg-slate-50 flex items-center justify-center px-4 py-8">
+        <div className="max-w-md w-full bg-white rounded-3xl border border-slate-200 shadow-lg p-8 text-slate-800">
+          <div className="mb-6 text-center">
+            <div className="inline-flex items-center justify-center h-16 w-16 rounded-full bg-emerald-100 text-emerald-800 text-2xl font-bold mb-4">
+              🔐
+            </div>
+            <h1 className="text-2xl font-semibold">Enter password</h1>
+            <p className="mt-2 text-sm text-slate-500">
+              A password is required to access this tracker.
+            </p>
+          </div>
+          <div className="space-y-4">
+            <label className="block text-sm font-medium text-slate-600">Password</label>
+            <input
+              type="password"
+              value={passwordInput}
+              onChange={(e) => setPasswordInput(e.target.value)}
+              onKeyDown={(e) => e.key === "Enter" && unlockApp()}
+              className="w-full rounded-2xl border border-slate-300 px-4 py-3 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-400"
+              autoFocus
+            />
+            {authError && <p className="text-sm text-rose-600">{authError}</p>}
+            <button
+              className="w-full rounded-2xl bg-slate-900 text-white px-4 py-3 text-sm font-semibold hover:bg-slate-700"
+              onClick={unlockApp}
+            >
+              Unlock
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   if (!state || !stats) {
     return (
