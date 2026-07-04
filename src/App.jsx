@@ -1,5 +1,7 @@
 import React, { useState, useEffect, useMemo, useRef, useCallback } from "react";
 import { supabase } from "./lib/supabase.js";
+import logoMoffett from "../images/logo-moffett.svg";
+import logoMoffettDark from "../images/logo-moffett-dark.svg";
 
 /* ───────────────────────── Persistence ─────────────────────────
    Uses the artifact storage API when available, falls back to
@@ -556,9 +558,7 @@ export default function App() {
       <div className="min-h-screen bg-slate-50 flex items-center justify-center px-4 py-8">
         <div className="max-w-md w-full bg-white rounded-3xl border border-slate-200 shadow-lg p-8 text-slate-800">
           <div className="mb-6 text-center">
-            <div className="inline-flex items-center justify-center h-16 w-16 rounded-full bg-emerald-100 text-emerald-800 text-2xl font-bold mb-4">
-              🔐
-            </div>
+            <img src={logoMoffettDark} alt="Moffett logo" className="mx-auto mb-4 h-14 w-auto" />
             <h1 className="text-2xl font-semibold">Enter password</h1>
             <p className="mt-2 text-sm text-slate-500">
               A password is required to access this tracker.
@@ -608,9 +608,7 @@ export default function App() {
       <header className="bg-slate-900 text-white">
         <div className="px-5 py-3 flex items-center gap-4 flex-wrap">
           <div className="flex items-center gap-2.5">
-            <div className="h-7 w-7 rounded bg-emerald-400 flex items-center justify-center text-slate-900 font-bold text-sm">
-              M
-            </div>
+            <img src={logoMoffett} alt="Moffett logo" className="h-8 w-auto" />
             <div>
               <h1 className="text-base font-semibold leading-tight">Site Training Tracker</h1>
               <p className="text-xs text-slate-400 leading-tight">
