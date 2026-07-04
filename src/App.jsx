@@ -558,7 +558,7 @@ export default function App() {
       <div className="min-h-screen bg-slate-50 flex items-center justify-center px-4 py-8">
         <div className="max-w-md w-full bg-white rounded-3xl border border-slate-200 shadow-lg p-8 text-slate-800">
           <div className="mb-6 text-center">
-            <img src={logoMoffettDark} alt="Moffett logo" className="mx-auto mb-4 h-14 w-auto" />
+            <img src={logoMoffett} alt="Moffett logo" className="mx-auto mb-4 h-14 w-auto" />
             <h1 className="text-2xl font-semibold">Enter password</h1>
             <p className="mt-2 text-sm text-slate-500">
               A password is required to access this tracker.
