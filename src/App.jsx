@@ -202,6 +202,9 @@ function migrateRecords(s) {
 function normalize(s) {
   if (!s.settings) s.settings = { passThreshold: 80 };
   migrateRecords(s);
+  Object.entries(s.records || {}).forEach(([k, rec]) => {
+    s.records[k] = ensureRecordHistory(rec);
+  });
   if (!Array.isArray(s.library)) {
     const seen = new Set();
     const lib = [];
@@ -257,13 +260,39 @@ function normalize(s) {
   return s;
 }
 
+function ensureRecordHistory(rec) {
+  if (!rec || typeof rec !== "object") return rec;
+  const history = Array.isArray(rec.history) ? [...rec.history] : [];
+  if (history.length === 0 && recHasData(rec)) {
+    history.push({ date: rec.date || "", score: rec.score ?? null, at: new Date().toISOString() });
+  }
+  if (history.length) rec.history = history;
+  return rec;
+}
+
+function appendRecordHistory(cur, merged) {
+  const prevDate = cur?.date || "";
+  const prevScore = cur?.score ?? null;
+  const nextDate = merged?.date || "";
+  const nextScore = merged?.score ?? null;
+  if (prevDate === nextDate && prevScore === nextScore) return merged;
+  const history = Array.isArray(cur?.history) ? [...cur.history] : [];
+  if (history.length === 0 && recHasData(cur)) {
+    history.push({ date: prevDate, score: prevScore, at: new Date().toISOString() });
+  }
+  history.push({ date: nextDate, score: nextScore, at: new Date().toISOString() });
+  merged.history = history;
+  return merged;
+}
+
 /* ───────────────────────── Status logic ───────────────────────── */
 function cellStatus(comp, rec, threshold) {
   if (!comp.scored) {
     return rec && rec.date ? "done" : "empty";
   }
   if (!rec || rec.score === null || rec.score === undefined || rec.score === "") return "empty";
-  return Number(rec.score) >= threshold ? "pass" : "fail";
+  const passThreshold = comp.passThreshold ?? threshold;
+  return Number(rec.score) >= passThreshold ? "pass" : "fail";
 }
 
 const STATUS_STYLE = {
@@ -433,6 +462,10 @@ export default function App() {
     const { sites, people, records } = state;
     const personSites = {}; // personId -> count trained
     const personLast = {}; // personId -> last iso
+    const personScoreAverages = {};
+    const siteScoreAverages = {};
+    const quizScoreAverages = {};
+    const quizNames = {};
     let totalScored = 0;
     let totalPassed = 0;
 
@@ -441,6 +474,7 @@ export default function App() {
       const scored = site.components.filter((c) => c.scored);
       let cells = 0,
         passed = 0;
+      const siteScores = [];
       people.forEach((p) => {
         scored.forEach((c) => {
           cells++;
@@ -450,6 +484,9 @@ export default function App() {
             passed++;
             totalPassed++;
           }
+          if (r && r.score !== null && r.score !== undefined && r.score !== "") {
+            siteScores.push(Number(r.score));
+          }
         });
         const tr = records[key(site.id, p.id, "trained")];
         if (tr && tr.date) {
@@ -458,12 +495,16 @@ export default function App() {
         }
       });
       sitePct[site.id] = cells ? passed / cells : 0;
+      siteScoreAverages[site.id] = siteScores.length
+        ? siteScores.reduce((sum, value) => sum + value, 0) / siteScores.length
+        : null;
     });
 
     const personPct = {};
     people.forEach((p) => {
       let cells = 0,
         passed = 0;
+      const personScores = [];
       sites.forEach((site) => {
         site.components
           .filter((c) => c.scored)
@@ -471,9 +512,42 @@ export default function App() {
             cells++;
             const r = records[key(site.id, p.id, c.id)];
             if (cellStatus(c, r, threshold) === "pass") passed++;
+            if (r && r.score !== null && r.score !== undefined && r.score !== "") {
+              personScores.push(Number(r.score));
+            }
           });
       });
       personPct[p.id] = cells ? passed / cells : 0;
+      personScoreAverages[p.id] = personScores.length
+        ? personScores.reduce((sum, value) => sum + value, 0) / personScores.length
+        : null;
+    });
+
+    sites.forEach((site) => {
+      site.components.forEach((component) => {
+        if (!component.scored) return;
+        quizNames[component.id] = component.name;
+      });
+    });
+
+    sites.forEach((site) => {
+      const scored = site.components.filter((c) => c.scored);
+      scored.forEach((component) => {
+        const values = quizScoreAverages[component.id] || [];
+        people.forEach((p) => {
+          const r = records[key(site.id, p.id, component.id)];
+          if (r && r.score !== null && r.score !== undefined && r.score !== "") {
+            values.push(Number(r.score));
+          }
+        });
+        quizScoreAverages[component.id] = values;
+      });
+    });
+
+    Object.entries(quizScoreAverages).forEach(([quizId, values]) => {
+      quizScoreAverages[quizId] = values.length
+        ? values.reduce((sum, value) => sum + value, 0) / values.length
+        : null;
     });
 
     return {
@@ -481,6 +555,10 @@ export default function App() {
       personPct,
       personSites,
       personLast,
+      personScoreAverages,
+      siteScoreAverages,
+      quizScoreAverages,
+      quizNames,
       overall: totalScored ? totalPassed / totalScored : 0,
       totalScored,
       totalPassed,
@@ -500,7 +578,7 @@ export default function App() {
     update((d) => {
       const k = key(siteId, personId, compId);
       const cur = d.records[k] || { date: "", score: null };
-      const merged = { ...cur, ...patch };
+      const merged = appendRecordHistory(cur, { ...cur, ...patch });
       if (!merged.date && (merged.score === null || merged.score === "")) delete d.records[k];
       else d.records[k] = merged;
 
@@ -1129,10 +1207,11 @@ function CellEditModal({ state, edit, threshold, onClose, onSave, onClear }) {
   const [score, setScore] = useState(rec.score ?? "");
   const scored = edit.comp.scored;
   const shared = edit.comp.id !== "trained";
+  const passThreshold = edit.comp.passThreshold ?? threshold;
   const otherSites = shared
     ? state.sites.filter((s) => s.id !== site.id && s.components.some((c) => c.id === edit.comp.id)).length
     : 0;
-  const passing = scored && score !== "" && Number(score) >= threshold;
+  const passing = scored && score !== "" && Number(score) >= passThreshold;
   return (
     <Modal title={`${person.name} — ${edit.comp.name}`} onClose={onClose}>
       <p className="text-xs text-slate-400 mb-2 flex items-center gap-1.5">
@@ -1148,7 +1227,7 @@ function CellEditModal({ state, edit, threshold, onClose, onSave, onClear }) {
         {scored && (
           <div>
             <label className="block text-xs font-medium text-slate-500 mb-1">
-              Score (%) · pass ≥ {threshold}
+              Score (%) · pass ≥ {passThreshold}
             </label>
             <div className="flex items-center gap-2">
               <input
@@ -1348,6 +1427,7 @@ function PersonModal({ mode, person, onClose, onSave, onDelete }) {
 /* ───────────────────────── Quizzes View (bulk assign) ───────────────────────── */
 function QuizzesView({ state, update }) {
   const [addType, setAddType] = useState(false);
+  const [editingThreshold, setEditingThreshold] = useState(null);
   const { library, sites } = state;
 
   const isAssigned = (siteId, compId) =>
@@ -1424,10 +1504,18 @@ function QuizzesView({ state, update }) {
                       <div>
                         <div className="font-medium text-slate-700">{comp.name}</div>
                         <div className="text-slate-400">
-                          {count}/{sites.length} sites
+                          {count}/{sites.length} sites • pass ≥ {comp.passThreshold ?? state.settings?.passThreshold ?? 80}%
                         </div>
                       </div>
                       <div className="flex gap-1 shrink-0">
+                        {comp.scored && (
+                          <button
+                            className="rounded px-1.5 py-0.5 text-xs text-slate-600 hover:bg-slate-100"
+                            onClick={() => setEditingThreshold(comp)}
+                          >
+                            Threshold
+                          </button>
+                        )}
                         <button
                           className="rounded px-1.5 py-0.5 text-xs text-emerald-700 hover:bg-emerald-50"
                           onClick={() => assignAll(comp)}
@@ -1468,12 +1556,44 @@ function QuizzesView({ state, update }) {
         </table>
       </div>
 
+      {editingThreshold && (
+        <Modal title={`Pass threshold · ${editingThreshold.name}`} onClose={() => setEditingThreshold(null)}>
+          <div className="space-y-4">
+            <div>
+              <label className="block text-xs font-medium text-slate-500 mb-1">Pass threshold (%)</label>
+              <input
+                type="number"
+                min="0"
+                max="100"
+                className={input}
+                value={editingThreshold.passThreshold ?? state.settings?.passThreshold ?? 80}
+                onChange={(e) =>
+                  update((d) => {
+                    const target = d.library.find((c) => c.id === editingThreshold.id);
+                    const siteTargets = d.sites.flatMap((site) => site.components.filter((c) => c.id === editingThreshold.id));
+                    if (target) target.passThreshold = Math.max(0, Math.min(100, Number(e.target.value) || 0));
+                    siteTargets.forEach((component) => {
+                      component.passThreshold = Math.max(0, Math.min(100, Number(e.target.value) || 0));
+                    });
+                  })
+                }
+              />
+            </div>
+            <div className="flex justify-end gap-2 pt-1">
+              <button className={btnGhost} onClick={() => setEditingThreshold(null)}>
+                Close
+              </button>
+            </div>
+          </div>
+        </Modal>
+      )}
+
       {addType && (
         <AddQuizTypeModal
           state={state}
           onClose={() => setAddType(false)}
-          onAdd={({ name, scored, applyAll }) => {
-            const comp = { id: uid(), name: name.trim(), scored };
+          onAdd={({ name, scored, passThreshold, applyAll }) => {
+            const comp = { id: uid(), name: name.trim(), scored, passThreshold: Number(passThreshold) };
             update((d) => {
               d.library.push(comp);
               if (applyAll)
@@ -1492,6 +1612,7 @@ function QuizzesView({ state, update }) {
 function AddQuizTypeModal({ onClose, onAdd }) {
   const [name, setName] = useState("");
   const [scored, setScored] = useState(true);
+  const [passThreshold, setPassThreshold] = useState(80);
   const [applyAll, setApplyAll] = useState(false);
   return (
     <Modal title="New quiz" onClose={onClose}>
@@ -1510,6 +1631,19 @@ function AddQuizTypeModal({ onClose, onAdd }) {
           <input type="checkbox" checked={scored} onChange={(e) => setScored(e.target.checked)} />
           Records a score (uncheck for a date-only sign-off)
         </label>
+        {scored && (
+          <div>
+            <label className="block text-xs font-medium text-slate-500 mb-1">Pass threshold (%)</label>
+            <input
+              type="number"
+              min="0"
+              max="100"
+              className={input}
+              value={passThreshold}
+              onChange={(e) => setPassThreshold(e.target.value)}
+            />
+          </div>
+        )}
         <label className="flex items-center gap-2 text-sm text-slate-600">
           <input type="checkbox" checked={applyAll} onChange={(e) => setApplyAll(e.target.checked)} />
           Assign to every site now
@@ -1518,7 +1652,7 @@ function AddQuizTypeModal({ onClose, onAdd }) {
           <button className={btnGhost} onClick={onClose}>
             Cancel
           </button>
-          <button className={btnPrimary} disabled={!name.trim()} onClick={() => onAdd({ name, scored, applyAll })}>
+          <button className={btnPrimary} disabled={!name.trim()} onClick={() => onAdd({ name, scored, passThreshold, applyAll })}>
             Add quiz
           </button>
         </div>
@@ -1664,12 +1798,108 @@ function StageModal({ mode, stage, onClose, onSave, onDelete }) {
 
 /* ───────────────────────── Overview View ───────────────────────── */
 function OverviewView({ state, stats, threshold, update, onResetSeed }) {
+  const [filterSite, setFilterSite] = useState("all");
+  const [filterPerson, setFilterPerson] = useState("all");
+  const [filterQuiz, setFilterQuiz] = useState("all");
+
   const cards = [
     ["Sites", state.sites.length],
     ["People", state.people.length],
     ["Quiz cells passed", `${stats.totalPassed} / ${stats.totalScored}`],
     ["Overall completion", `${Math.round(stats.overall * 100)}%`],
   ];
+
+  const filteredPeople = state.people.filter((person) => (filterPerson === "all" ? true : person.id === filterPerson));
+  const filteredSites = state.sites.filter((site) => (filterSite === "all" ? true : site.id === filterSite));
+  const quizOptions = state.sites.flatMap((site) => site.components.filter((c) => c.scored)).filter(
+    (comp, index, self) => self.findIndex((item) => item.id === comp.id) === index
+  );
+  const selectedQuiz = quizOptions.find((comp) => comp.id === filterQuiz) || null;
+
+  const performerRows = filteredPeople
+    .map((person) => {
+      let scored = 0;
+      let passed = 0;
+      filteredSites.forEach((site) => {
+        site.components.filter((c) => c.scored).forEach((component) => {
+          if (filterQuiz !== "all" && component.id !== filterQuiz) return;
+          scored++;
+          const rec = state.records[key(site.id, person.id, component.id)] || {};
+          const passThreshold = component.passThreshold ?? threshold;
+          if (rec.score !== null && rec.score !== undefined && rec.score !== "" && Number(rec.score) >= passThreshold) {
+            passed++;
+          }
+        });
+      });
+      const rate = scored ? passed / scored : 0;
+      return { person, rate, scored, passed };
+    })
+    .filter((row) => row.scored > 0)
+    .sort((a, b) => b.rate - a.rate);
+
+  const topPerformers = performerRows.slice(0, 5);
+  const bottomPerformers = performerRows.slice(-5).reverse();
+
+  const passRateChart = filteredSites.map((site) => {
+    let scored = 0;
+    let passed = 0;
+    filteredPeople.forEach((person) => {
+      site.components.filter((c) => c.scored).forEach((component) => {
+        if (filterQuiz !== "all" && component.id !== filterQuiz) return;
+        scored++;
+        const rec = state.records[key(site.id, person.id, component.id)] || {};
+        const passThreshold = component.passThreshold ?? threshold;
+        if (rec.score !== null && rec.score !== undefined && rec.score !== "" && Number(rec.score) >= passThreshold) {
+          passed++;
+        }
+      });
+    });
+    return { site, rate: scored ? passed / scored : 0, scored, passed };
+  });
+
+  const scoreTrend = useMemo(() => {
+    const allEntries = [];
+    state.people.forEach((person) => {
+      state.sites.forEach((site) => {
+        site.components.filter((c) => c.scored).forEach((component) => {
+          if (filterQuiz !== "all" && component.id !== filterQuiz) return;
+          const rec = state.records[key(site.id, person.id, component.id)] || {};
+          if (rec.score !== null && rec.score !== undefined && rec.score !== "" && rec.date) {
+            allEntries.push({ date: rec.date, score: Number(rec.score), person: person.name, site: site.name, component: component.name });
+          }
+        });
+      });
+    });
+    return allEntries
+      .sort((a, b) => a.date.localeCompare(b.date))
+      .slice(-12);
+  }, [state, filterQuiz, threshold]);
+
+  const exportResults = () => {
+    const payload = {
+      generatedAt: new Date().toISOString(),
+      filters: { site: filterSite, person: filterPerson, quiz: filterQuiz },
+      summary: {
+        totalSites: state.sites.length,
+        totalPeople: state.people.length,
+        totalPassed: stats.totalPassed,
+        totalScored: stats.totalScored,
+        overallCompletion: `${Math.round(stats.overall * 100)}%`,
+      },
+      topPerformers,
+      bottomPerformers,
+      passRateChart,
+      scoreTrend,
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "training-analytics-report.json";
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
   return (
     <div className="space-y-5">
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
@@ -1679,6 +1909,203 @@ function OverviewView({ state, stats, threshold, update, onResetSeed }) {
             <div className="text-2xl font-bold text-slate-800 mt-1 tabular-nums">{val}</div>
           </div>
         ))}
+      </div>
+
+      <div className="bg-white rounded-xl border border-slate-200 p-4 flex flex-wrap gap-3 items-end">
+        <div>
+          <label className="block text-xs font-medium text-slate-500 mb-1">Site filter</label>
+          <select className={input} value={filterSite} onChange={(e) => setFilterSite(e.target.value)}>
+            <option value="all">All sites</option>
+            {state.sites.map((site) => (
+              <option key={site.id} value={site.id}>{site.name}</option>
+            ))}
+          </select>
+        </div>
+        <div>
+          <label className="block text-xs font-medium text-slate-500 mb-1">Person filter</label>
+          <select className={input} value={filterPerson} onChange={(e) => setFilterPerson(e.target.value)}>
+            <option value="all">All people</option>
+            {state.people.map((person) => (
+              <option key={person.id} value={person.id}>{person.name}</option>
+            ))}
+          </select>
+        </div>
+        <div>
+          <label className="block text-xs font-medium text-slate-500 mb-1">Quiz filter</label>
+          <select className={input} value={filterQuiz} onChange={(e) => setFilterQuiz(e.target.value)}>
+            <option value="all">All quizzes</option>
+            {quizOptions.map((comp) => (
+              <option key={comp.id} value={comp.id}>{comp.name}</option>
+            ))}
+          </select>
+        </div>
+        {selectedQuiz && (
+          <div className="text-xs text-slate-500 bg-slate-50 rounded-lg px-3 py-2">
+            Current pass threshold: {selectedQuiz.passThreshold ?? threshold}%
+          </div>
+        )}
+      </div>
+
+      <div className="grid gap-5 xl:grid-cols-3">
+        <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
+          <div className="px-5 py-3 border-b border-slate-100">
+            <h2 className="font-semibold text-slate-800">Average by person</h2>
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm">
+              <thead>
+                <tr className="text-slate-500 text-left">
+                  <th className="px-5 py-2 font-medium">Person</th>
+                  <th className="px-3 py-2 font-medium">Avg score</th>
+                </tr>
+              </thead>
+              <tbody>
+                {state.people
+                  .map((person) => ({ person, average: stats.personScoreAverages[person.id] }))
+                  .sort((a, b) => (b.average ?? -1) - (a.average ?? -1))
+                  .map(({ person, average }) => (
+                    <tr key={person.id} className="border-t border-slate-50">
+                      <td className="px-5 py-2.5 font-medium text-slate-700">{person.name}</td>
+                      <td className="px-3 py-2.5 tabular-nums text-slate-600">
+                        {average === null ? "—" : `${average.toFixed(1)}%`}
+                      </td>
+                    </tr>
+                  ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
+          <div className="px-5 py-3 border-b border-slate-100">
+            <h2 className="font-semibold text-slate-800">Average by site</h2>
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm">
+              <thead>
+                <tr className="text-slate-500 text-left">
+                  <th className="px-5 py-2 font-medium">Site</th>
+                  <th className="px-3 py-2 font-medium">Avg score</th>
+                </tr>
+              </thead>
+              <tbody>
+                {state.sites
+                  .map((site) => ({ site, average: stats.siteScoreAverages[site.id] }))
+                  .sort((a, b) => (b.average ?? -1) - (a.average ?? -1))
+                  .map(({ site, average }) => (
+                    <tr key={site.id} className="border-t border-slate-50">
+                      <td className="px-5 py-2.5 font-medium text-slate-700">{site.name}</td>
+                      <td className="px-3 py-2.5 tabular-nums text-slate-600">
+                        {average === null ? "—" : `${average.toFixed(1)}%`}
+                      </td>
+                    </tr>
+                  ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
+          <div className="px-5 py-3 border-b border-slate-100">
+            <h2 className="font-semibold text-slate-800">Average by quiz</h2>
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm">
+              <thead>
+                <tr className="text-slate-500 text-left">
+                  <th className="px-5 py-2 font-medium">Quiz</th>
+                  <th className="px-3 py-2 font-medium">Avg score</th>
+                </tr>
+              </thead>
+              <tbody>
+                {Object.entries(stats.quizScoreAverages)
+                  .map(([quizId, average]) => ({ quizId, average, name: stats.quizNames[quizId] || quizId }))
+                  .sort((a, b) => (b.average ?? -1) - (a.average ?? -1))
+                  .map(({ quizId, average, name }) => (
+                    <tr key={quizId} className="border-t border-slate-50">
+                      <td className="px-5 py-2.5 font-medium text-slate-700">{name}</td>
+                      <td className="px-3 py-2.5 tabular-nums text-slate-600">
+                        {average === null ? "—" : `${average.toFixed(1)}%`}
+                      </td>
+                    </tr>
+                  ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
+        <div className="px-5 py-3 border-b border-slate-100">
+          <h2 className="font-semibold text-slate-800">Top & bottom performers</h2>
+        </div>
+        <div className="grid gap-4 p-5 md:grid-cols-2">
+          <div>
+            <div className="text-sm font-semibold text-emerald-700 mb-2">Top performers</div>
+            <ul className="space-y-2">
+              {topPerformers.map((row) => (
+                <li key={row.person.id} className="flex items-center justify-between rounded-lg border border-slate-100 px-3 py-2 text-sm">
+                  <span className="text-slate-700">{row.person.name}</span>
+                  <span className="font-medium tabular-nums text-slate-600">{Math.round(row.rate * 100)}%</span>
+                </li>
+              ))}
+            </ul>
+          </div>
+          <div>
+            <div className="text-sm font-semibold text-rose-700 mb-2">Bottom performers</div>
+            <ul className="space-y-2">
+              {bottomPerformers.map((row) => (
+                <li key={row.person.id} className="flex items-center justify-between rounded-lg border border-slate-100 px-3 py-2 text-sm">
+                  <span className="text-slate-700">{row.person.name}</span>
+                  <span className="font-medium tabular-nums text-slate-600">{Math.round(row.rate * 100)}%</span>
+                </li>
+              ))}
+            </ul>
+          </div>
+        </div>
+      </div>
+
+      <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
+        <div className="px-5 py-3 border-b border-slate-100 flex items-center justify-between">
+          <h2 className="font-semibold text-slate-800">Pass rate by site</h2>
+          <button className={btnGhost} onClick={exportResults}>Export results</button>
+        </div>
+        <div className="p-5 space-y-3">
+          {passRateChart.map(({ site, rate }) => (
+            <div key={site.id}>
+              <div className="mb-1 flex items-center justify-between text-sm">
+                <span className="font-medium text-slate-700">{site.name}</span>
+                <span className="text-slate-500 tabular-nums">{Math.round(rate * 100)}%</span>
+              </div>
+              <div className="h-2 w-full overflow-hidden rounded-full bg-slate-200">
+                <div className="h-full rounded-full bg-emerald-500" style={{ width: `${Math.round(rate * 100)}%` }} />
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
+        <div className="px-5 py-3 border-b border-slate-100">
+          <h2 className="font-semibold text-slate-800">Average score trend</h2>
+        </div>
+        <div className="p-5 space-y-3">
+          {scoreTrend.length === 0 ? (
+            <p className="text-sm text-slate-400">No scored history yet for this selection.</p>
+          ) : (
+            <div className="space-y-2">
+              {scoreTrend.map((entry) => (
+                <div key={`${entry.date}-${entry.person}-${entry.site}`} className="rounded-lg border border-slate-100 px-3 py-2 text-sm text-slate-600">
+                  <div className="flex items-center justify-between gap-2">
+                    <span>{entry.person} · {entry.site} · {entry.component}</span>
+                    <span className="font-medium tabular-nums">{entry.score}%</span>
+                  </div>
+                  <div className="text-xs text-slate-400">{fmtDate(entry.date)}</div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
       </div>
 
       {/* Trained heatmap: sites x people */}
