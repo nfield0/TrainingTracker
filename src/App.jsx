@@ -1459,6 +1459,20 @@ function QuizzesView({ state, update }) {
       })
     );
 
+  const deleteQuiz = (comp) => {
+    if (!window.confirm(`Delete quiz “${comp.name}” from all sites and remove its records?`)) return;
+    update((d) => {
+      d.library = d.library.filter((item) => item.id !== comp.id);
+      d.sites.forEach((site) => {
+        site.components = site.components.filter((c) => c.id !== comp.id);
+      });
+      Object.keys(d.records).forEach((keyName) => {
+        const parts = keyName.split("|");
+        if (parts[0] === "Q" && parts[2] === comp.id) delete d.records[keyName];
+      });
+    });
+  };
+
   return (
     <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
       <div className="px-5 py-3 border-b border-slate-100 flex items-center justify-between flex-wrap gap-2">
@@ -1527,6 +1541,12 @@ function QuizzesView({ state, update }) {
                           onClick={() => clearAll(comp)}
                         >
                           None
+                        </button>
+                        <button
+                          className="rounded px-1.5 py-0.5 text-xs text-rose-700 hover:bg-rose-100"
+                          onClick={() => deleteQuiz(comp)}
+                        >
+                          Delete
                         </button>
                       </div>
                     </div>
