@@ -608,7 +608,7 @@ export default function App() {
       <header className="bg-slate-900 text-white">
         <div className="px-5 py-3 flex items-center gap-4 flex-wrap">
           <div className="flex items-center gap-2.5">
-            <img src={logoMoffett} alt="Moffett logo" className="h-8 w-auto" />
+            <img src={logoMoffettDark} alt="Moffett logo" className="h-8 w-auto" />
             <div>
               <h1 className="text-base font-semibold leading-tight">Site Training Tracker</h1>
               <p className="text-xs text-slate-400 leading-tight">
