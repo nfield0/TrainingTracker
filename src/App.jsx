@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useMemo, useRef, useCallback } from "react";
 import { supabase } from "./lib/supabase.js";
+import { applyQuizThreshold, clampThreshold, getQuizPassThreshold } from "./lib/thresholds.js";
 import logoMoffett from "../images/logo-moffett.svg";
 import logoMoffettDark from "../images/logo-moffett-dark.svg";
 
@@ -1427,8 +1428,9 @@ function PersonModal({ mode, person, onClose, onSave, onDelete }) {
 /* ───────────────────────── Quizzes View (bulk assign) ───────────────────────── */
 function QuizzesView({ state, update }) {
   const [addType, setAddType] = useState(false);
-  const [editingThreshold, setEditingThreshold] = useState(null);
+  const [editingThresholdId, setEditingThresholdId] = useState(null);
   const { library, sites } = state;
+  const editingThreshold = library.find((comp) => comp.id === editingThresholdId) || null;
 
   const isAssigned = (siteId, compId) =>
     sites.find((s) => s.id === siteId)?.components.some((c) => c.id === compId);
@@ -1518,14 +1520,14 @@ function QuizzesView({ state, update }) {
                       <div>
                         <div className="font-medium text-slate-700">{comp.name}</div>
                         <div className="text-slate-400">
-                          {count}/{sites.length} sites • pass ≥ {comp.passThreshold ?? state.settings?.passThreshold ?? 80}%
+                          {count}/{sites.length} sites • pass ≥ {getQuizPassThreshold(comp, state.settings?.passThreshold ?? 80)}%
                         </div>
                       </div>
                       <div className="flex gap-1 shrink-0">
                         {comp.scored && (
                           <button
                             className="rounded px-1.5 py-0.5 text-xs text-slate-600 hover:bg-slate-100"
-                            onClick={() => setEditingThreshold(comp)}
+                            onClick={() => setEditingThresholdId(comp.id)}
                           >
                             Threshold
                           </button>
@@ -1577,7 +1579,7 @@ function QuizzesView({ state, update }) {
       </div>
 
       {editingThreshold && (
-        <Modal title={`Pass threshold · ${editingThreshold.name}`} onClose={() => setEditingThreshold(null)}>
+        <Modal title={`Pass threshold · ${editingThreshold.name}`} onClose={() => setEditingThresholdId(null)}>
           <div className="space-y-4">
             <div>
               <label className="block text-xs font-medium text-slate-500 mb-1">Pass threshold (%)</label>
@@ -1586,21 +1588,16 @@ function QuizzesView({ state, update }) {
                 min="0"
                 max="100"
                 className={input}
-                value={editingThreshold.passThreshold ?? state.settings?.passThreshold ?? 80}
+                value={getQuizPassThreshold(editingThreshold, state.settings?.passThreshold ?? 80)}
                 onChange={(e) =>
                   update((d) => {
-                    const target = d.library.find((c) => c.id === editingThreshold.id);
-                    const siteTargets = d.sites.flatMap((site) => site.components.filter((c) => c.id === editingThreshold.id));
-                    if (target) target.passThreshold = Math.max(0, Math.min(100, Number(e.target.value) || 0));
-                    siteTargets.forEach((component) => {
-                      component.passThreshold = Math.max(0, Math.min(100, Number(e.target.value) || 0));
-                    });
+                    applyQuizThreshold(d, editingThreshold.id, clampThreshold(e.target.value, state.settings?.passThreshold ?? 80));
                   })
                 }
               />
             </div>
             <div className="flex justify-end gap-2 pt-1">
-              <button className={btnGhost} onClick={() => setEditingThreshold(null)}>
+              <button className={btnGhost} onClick={() => setEditingThresholdId(null)}>
                 Close
               </button>
             </div>
@@ -1613,7 +1610,7 @@ function QuizzesView({ state, update }) {
           state={state}
           onClose={() => setAddType(false)}
           onAdd={({ name, scored, passThreshold, applyAll }) => {
-            const comp = { id: uid(), name: name.trim(), scored, passThreshold: Number(passThreshold) };
+            const comp = { id: uid(), name: name.trim(), scored, passThreshold: clampThreshold(passThreshold, state.settings?.passThreshold ?? 80) };
             update((d) => {
               d.library.push(comp);
               if (applyAll)
