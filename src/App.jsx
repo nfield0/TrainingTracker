@@ -381,6 +381,7 @@ export default function App() {
   const [authError, setAuthError] = useState("");
   const saveTimer = useRef(null);
   const fileInput = useRef(null);
+  const isDirty = useRef(false);
 
   const unlockApp = () => {
     if (passwordInput === APP_PASSWORD) {
@@ -427,6 +428,7 @@ export default function App() {
         filter: `key=eq.${STORAGE_KEY}`,
       },
       () => {
+        if (isDirty.current) return;
         loadState().then((loaded) => applyLoadedState(loaded));
       }
     );
@@ -434,6 +436,7 @@ export default function App() {
     channel.subscribe();
 
     const intervalId = window.setInterval(() => {
+      if (isDirty.current) return;
       loadState().then((loaded) => applyLoadedState(loaded));
     }, 2000);
 
@@ -443,14 +446,16 @@ export default function App() {
     };
   }, [applyLoadedState]);
 
-  // debounced save on change
+// debounced save on change
   useEffect(() => {
     if (!state) return;
+    isDirty.current = true;
     setSaveStatus("saving");
     if (saveTimer.current) clearTimeout(saveTimer.current);
     saveTimer.current = setTimeout(async () => {
       const ok = await persistState(state);
       setSaveStatus(ok ? "saved" : "local");
+      isDirty.current = false;
     }, 500);
     return () => saveTimer.current && clearTimeout(saveTimer.current);
   }, [state]);
