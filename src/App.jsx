@@ -286,6 +286,12 @@ function appendRecordHistory(cur, merged) {
   return merged;
 }
 
+function getLastRecordHistory(rec) {
+  const history = Array.isArray(rec?.history) ? rec.history.filter(recHasData) : [];
+  if (history.length <= 1) return null;
+  return history[history.length - 2];
+}
+
 /* ───────────────────────── Status logic ───────────────────────── */
 function cellStatus(comp, rec, threshold) {
   if (!comp.scored) {
@@ -960,6 +966,7 @@ function SitesView({ state, stats, threshold, selectedSite, setSelectedSite, upd
                           ? { date: getRetrainingDate(state.records[key(site.id, p.id, "trained")]?.date || "") }
                           : state.records[key(site.id, p.id, c.id)] || {};
                         const st = cellStatus(c, rec, threshold);
+                        const lastHistory = c.scored ? getLastRecordHistory(rec) : null;
                         return (
                           <td key={c.id} className="px-3 py-2 border-b border-slate-50">
                             {c.id === "retraining" ? (
@@ -981,6 +988,11 @@ function SitesView({ state, stats, threshold, selectedSite, setSelectedSite, upd
                                       <span className="font-semibold tabular-nums">{rec.score}%</span>
                                       {rec.date && (
                                         <span className="block opacity-70 tabular-nums">{fmtDate(rec.date)}</span>
+                                      )}
+                                      {lastHistory && (
+                                        <span className="block mt-1 text-[11px] text-slate-500">
+                                          Last: {lastHistory.score}% · {fmtDate(lastHistory.date)}
+                                        </span>
                                       )}
                                     </>
                                   ) : (
@@ -1218,6 +1230,7 @@ function CellEditModal({ state, edit, threshold, onClose, onSave, onClear }) {
     ? state.sites.filter((s) => s.id !== site.id && s.components.some((c) => c.id === edit.comp.id)).length
     : 0;
   const passing = scored && score !== "" && Number(score) >= passThreshold;
+  const lastHistory = scored ? getLastRecordHistory(rec) : null;
   return (
     <Modal title={`${person.name} — ${edit.comp.name}`} onClose={onClose}>
       <p className="text-xs text-slate-400 mb-2 flex items-center gap-1.5">
@@ -1255,6 +1268,11 @@ function CellEditModal({ state, edit, threshold, onClose, onSave, onClear }) {
                 </span>
               )}
             </div>
+            {lastHistory && (
+              <div className="mt-2 text-xs text-slate-500">
+                Last score: {lastHistory.score}% on {fmtDate(lastHistory.date)}
+              </div>
+            )}
           </div>
         )}
         <div>
@@ -1831,6 +1849,43 @@ function OverviewView({ state, stats, threshold, update, onResetSeed }) {
     ["Overall completion", `${Math.round(stats.overall * 100)}%`],
   ];
 
+  const lastScoreEntries = [];
+  const comparisons = [];
+  state.people.forEach((person) => {
+    state.sites.forEach((site) => {
+      site.components.filter((c) => c.scored).forEach((component) => {
+        const rec = state.records[key(site.id, person.id, component.id)] || {};
+        const lastHistory = getLastRecordHistory(rec);
+        if (lastHistory && lastHistory.score !== null && lastHistory.score !== undefined && lastHistory.score !== "") {
+          lastScoreEntries.push({ ...lastHistory, person: person.name, site: site.name, component: component.name });
+        }
+        const curScore = rec.score ?? null;
+        if (lastHistory && curScore !== null && curScore !== undefined && curScore !== "") {
+          comparisons.push({
+            personId: person.id,
+            person: person.name,
+            siteId: site.id,
+            site: site.name,
+            componentId: component.id,
+            component: component.name,
+            lastScore: Number(lastHistory.score),
+            lastDate: lastHistory.date,
+            currentScore: Number(curScore),
+            currentDate: rec.date || "",
+            delta: Number(curScore) - Number(lastHistory.score),
+            at: lastHistory.at || "",
+          });
+        }
+      });
+    });
+  });
+
+  const latestLastScore = lastScoreEntries.sort((a, b) => b.at.localeCompare(a.at))[0] || null;
+
+  if (latestLastScore) {
+    cards.push(["Latest prior score", `${latestLastScore.score}% on ${fmtDate(latestLastScore.date)}`]);
+  }
+
   const filteredPeople = state.people.filter((person) => (filterPerson === "all" ? true : person.id === filterPerson));
   const filteredSites = state.sites.filter((site) => (filterSite === "all" ? true : site.id === filterSite));
   const quizOptions = state.sites.flatMap((site) => site.components.filter((c) => c.scored)).filter(
@@ -1922,6 +1977,43 @@ function OverviewView({ state, stats, threshold, update, onResetSeed }) {
     URL.revokeObjectURL(url);
   };
 
+  const filteredComparisons = comparisons.filter((c) => {
+    if (filterSite !== "all" && c.siteId !== filterSite) return false;
+    if (filterPerson !== "all" && c.personId !== filterPerson) return false;
+    if (filterQuiz !== "all" && c.componentId !== filterQuiz) return false;
+    return true;
+  });
+
+  // Aggregate per component to avoid duplicate rows for the same shared quiz
+  const groupedComparisonsMap = new Map();
+  filteredComparisons.forEach((c) => {
+    const keyId = c.componentId;
+    const entry = groupedComparisonsMap.get(keyId) || {
+      componentId: c.componentId,
+      component: c.component,
+      count: 0,
+      lastSum: 0,
+      curSum: 0,
+    };
+    entry.count += 1;
+    entry.lastSum += Number.isFinite(c.lastScore) ? c.lastScore : 0;
+    entry.curSum += Number.isFinite(c.currentScore) ? c.currentScore : 0;
+    groupedComparisonsMap.set(keyId, entry);
+  });
+
+  const groupedComparisons = Array.from(groupedComparisonsMap.values()).map((g) => {
+    const lastAvg = g.count ? Math.round(g.lastSum / g.count) : 0;
+    const curAvg = g.count ? Math.round(g.curSum / g.count) : 0;
+    return {
+      componentId: g.componentId,
+      component: g.component,
+      lastScore: lastAvg,
+      currentScore: curAvg,
+      delta: curAvg - lastAvg,
+      count: g.count,
+    };
+  });
+
   return (
     <div className="space-y-5">
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
@@ -1932,6 +2024,37 @@ function OverviewView({ state, stats, threshold, update, onResetSeed }) {
           </div>
         ))}
       </div>
+      {latestLastScore && (
+        <div className="rounded-2xl border border-emerald-200 bg-emerald-50 p-4 text-sm text-emerald-900">
+          Latest prior score: <span className="font-semibold">{latestLastScore.score}%</span> on <span className="font-semibold">{fmtDate(latestLastScore.date)}</span>
+          <span className="text-slate-600"> — {latestLastScore.person} · {latestLastScore.component}</span>
+        </div>
+      )}
+
+      {groupedComparisons.length > 0 && (
+        <div className="bg-white rounded-xl border border-slate-200 p-4">
+          <div className="flex items-center justify-between">
+            <h2 className="font-semibold text-slate-800">Last → Current score (trend)</h2>
+            <div className="text-xs text-slate-400">Showing {groupedComparisons.length} quizzes (averaged)</div>
+          </div>
+          <div className="mt-3 space-y-2 max-h-64 overflow-auto">
+            {groupedComparisons
+              .slice()
+              .sort((a, b) => Math.abs(b.delta) - Math.abs(a.delta))
+              .map((c) => (
+                <div key={`${c.componentId}`} className="flex items-center gap-3">
+                  <div className="w-56 text-sm text-slate-700 truncate">{c.component} <span className="text-xs text-slate-400">({c.count})</span></div>
+                  <div className="flex items-center gap-2">
+                    <div className="text-sm text-slate-500 tabular-nums">{c.lastScore}%</div>
+                    <div className="text-xs text-slate-400">→</div>
+                    <div className={`text-sm font-semibold tabular-nums ${c.delta >= 0 ? "text-emerald-700" : "text-rose-700"}`}>{c.currentScore}%</div>
+                  </div>
+                  <div className="ml-auto text-xs text-slate-400">{c.delta >= 0 ? "+" : "-"}{Math.abs(c.delta)} pts</div>
+                </div>
+              ))}
+          </div>
+        </div>
+      )}
 
       <div className="bg-white rounded-xl border border-slate-200 p-4 flex flex-wrap gap-3 items-end">
         <div>
