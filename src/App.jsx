@@ -3,6 +3,8 @@ import { supabase } from "./lib/supabase.js";
 import { applyQuizThreshold, clampThreshold, getQuizPassThreshold } from "./lib/thresholds.js";
 import logoMoffett from "../images/logo-moffett.svg";
 import logoMoffettDark from "../images/logo-moffett-dark.svg";
+import QuizPlayer from "./components/QuizPlayer.jsx";
+import AuthForm from "./components/AuthForm.jsx";
 
 /* ───────────────────────── Persistence ─────────────────────────
    Uses the artifact storage API when available, falls back to
@@ -170,7 +172,7 @@ function buildSeed() {
   SEED_TRAINED.forEach(([s, p, date]) => {
     records[key(s, p, "trained")] = { date, score: null };
   });
-  return { sites, people, records, library: DEFAULT_LIBRARY.map((c) => ({ ...c })), settings: { passThreshold: 80 }, stages: DEFAULT_STAGES.map((s) => ({ ...s })) };
+  return { sites, people, records, library: DEFAULT_LIBRARY.map((c) => ({ ...c })), settings: { passThreshold: 80 }, stages: DEFAULT_STAGES.map((s) => ({ ...s })), users: [] };
 }
 
 /* Convert legacy `siteId|personId|compId` records to the new scheme:
@@ -292,6 +294,38 @@ function getLastRecordHistory(rec) {
   return history[history.length - 2];
 }
 
+function getUserAccount(state, authUser) {
+  if (!state?.users || !authUser) return null;
+  const normalizedEmail = authUser.email?.toLowerCase();
+  return (
+    state.users.find((user) => {
+      if (authUser.id && user.id && user.id === authUser.id) return true;
+      return normalizedEmail && user.email?.toLowerCase() === normalizedEmail;
+    }) || null
+  );
+}
+
+function getAssignedPersonIds(state, authUser) {
+  if (!state || !authUser || authUser.role === "admin") return [];
+  const account = getUserAccount(state, authUser);
+  if (!account) return [];
+  return Array.isArray(account.personIds) ? account.personIds : [];
+}
+
+function isPersonVisibleToUser(person, state, authUser) {
+  if (!person || !authUser || authUser.role === "admin") return true;
+  const assignedIds = getAssignedPersonIds(state, authUser);
+  if (!assignedIds.length) return false;
+  return assignedIds.includes(person.id);
+}
+
+function canTakeQuiz(rec) {
+  if (!rec || typeof rec !== "object") return true;
+  if (rec.reviewed) return false;
+  const hasAnswer = rec.date || (rec.score !== null && rec.score !== undefined && rec.score !== "");
+  return !hasAnswer;
+}
+
 /* ───────────────────────── Status logic ───────────────────────── */
 function cellStatus(comp, rec, threshold) {
   if (!comp.scored) {
@@ -327,6 +361,15 @@ function Swatch({ color, size = 14 }) {
       className="inline-block rounded-sm border border-slate-300 shrink-0"
       style={{ width: size, height: size, backgroundColor: color }}
     />
+  );
+}
+
+function AccessEmptyState({ title, message }) {
+  return (
+    <div className="rounded-xl border border-dashed border-slate-200 bg-slate-50 p-8 text-center text-sm text-slate-500">
+      <p className="font-semibold text-slate-700">{title}</p>
+      <p className="mt-2">{message}</p>
+    </div>
   );
 }
 
@@ -377,26 +420,145 @@ const input =
 
 /* ───────────────────────── Main App ───────────────────────── */
 export default function App() {
-  const APP_PASSWORD = "training123";
   const [state, setState] = useState(null);
   const [view, setView] = useState("sites");
   const [selectedSite, setSelectedSite] = useState(null);
   const [saveStatus, setSaveStatus] = useState("idle"); // idle | saving | saved | local
-  const [authUnlocked, setAuthUnlocked] = useState(false);
-  const [passwordInput, setPasswordInput] = useState("");
+  const [authUser, setAuthUser] = useState(null); // { id, email, role }
   const [authError, setAuthError] = useState("");
+  const [authChecking, setAuthChecking] = useState(true);
   const saveTimer = useRef(null);
   const fileInput = useRef(null);
   const isDirty = useRef(false);
 
-  const unlockApp = () => {
-    if (passwordInput === APP_PASSWORD) {
-      setAuthUnlocked(true);
-      setAuthError("");
+  // local password hashing helper
+  const hashPassword = async (pwd) => {
+    if (!pwd) return "";
+    const enc = new TextEncoder();
+    const data = enc.encode(pwd);
+    const hash = await crypto.subtle.digest("SHA-256", data);
+    const arr = Array.from(new Uint8Array(hash));
+    return arr.map((b) => b.toString(16).padStart(2, "0")).join("");
+  };
+
+  const upsertLocalUser = useCallback((email, role, hashValue, id) => {
+    setState((prev) => {
+      const next = structuredClone(prev || buildSeed());
+      const normalizedEmail = email.toLowerCase();
+      const existing = next.users?.find((u) => u.email === normalizedEmail);
+      if (existing) {
+        existing.role = role;
+        existing.personIds = Array.isArray(existing.personIds) ? existing.personIds : [];
+        if (hashValue) existing.hash = hashValue;
+        if (id) existing.id = id;
+      } else {
+        next.users = next.users || [];
+        next.users.push({ id, email: normalizedEmail, role, hash: hashValue || "", personIds: [] });
+      }
+      return next;
+    });
+  }, []);
+
+  const syncAuthUser = useCallback(async (sessionUser, profileRole = "team") => {
+    if (!sessionUser) {
+      setAuthUser(null);
       return;
     }
-    setAuthError("Incorrect password. Please try again.");
+    const normalizedEmail = sessionUser.email?.toLowerCase() || "";
+    const nextUser = { id: sessionUser.id, email: normalizedEmail, role: profileRole };
+    setAuthUser(nextUser);
+    upsertLocalUser(normalizedEmail, profileRole, "", sessionUser.id);
+  }, [upsertLocalUser]);
+
+  const signUpLocal = async (email, password, requestedRole = "team") => {
+    const h = await hashPassword(password);
+    let role = requestedRole === "admin" ? "admin" : "team";
+    setState((prev) => {
+      const next = structuredClone(prev || buildSeed());
+      const exists = next.users?.some((u) => u.email === email.toLowerCase());
+      if (exists) throw new Error("User already exists");
+      role = next.users && next.users.length === 0 ? "admin" : requestedRole === "admin" ? "admin" : "team";
+      next.users = next.users || [];
+      next.users.push({ email: email.toLowerCase(), hash: h, role, personIds: [] });
+      return next;
+    });
+    setAuthUser({ email: email.toLowerCase(), role });
   };
+
+  const signInLocal = async (email, password) => {
+    const h = await hashPassword(password);
+    const user = state?.users?.find((u) => u.email === email.toLowerCase());
+    if (!user || user.hash !== h) throw new Error("Invalid credentials");
+    setAuthUser({ id: user.id, email: user.email, role: user.role });
+  };
+
+  const createAccount = useCallback(async (email, password, role = "team") => {
+    const normalizedEmail = email.toLowerCase();
+    const resolvedRole = role === "admin" ? "admin" : "team";
+
+    if (!supabase) {
+      await signUpLocal(normalizedEmail, password, resolvedRole);
+      return;
+    }
+
+    const { data, error } = await supabase.auth.signUp({
+      email: normalizedEmail,
+      password,
+      options: {
+        emailRedirectTo: typeof window !== "undefined" ? window.location.origin : undefined,
+      },
+    });
+
+    if (error) throw error;
+
+    const createdUser = data.user;
+
+    if (createdUser) {
+      try {
+        await supabase.from("app_users").upsert({ id: createdUser.id, email: normalizedEmail, role: resolvedRole }, { onConflict: "id" });
+      } catch (profileError) {
+        console.warn("Unable to write app_users profile", profileError);
+      }
+      if (data.session?.user) {
+        await syncAuthUser(data.session.user, resolvedRole);
+      } else {
+        upsertLocalUser(normalizedEmail, resolvedRole, "", createdUser.id);
+      }
+    }
+  }, [syncAuthUser, upsertLocalUser]);
+
+  const createUserFromAdmin = useCallback(async (email, password, role = "team") => {
+    if (!supabase) {
+      await signUpLocal(email, password);
+      return;
+    }
+
+    await createAccount(email, password, role);
+    const normalizedEmail = email.toLowerCase();
+    upsertLocalUser(normalizedEmail, role === "admin" ? "admin" : "team", "", "");
+  }, [createAccount, upsertLocalUser]);
+
+  const signIn = useCallback(async (email, password) => {
+    const normalizedEmail = email.toLowerCase();
+    if (!supabase) {
+      await signInLocal(normalizedEmail, password);
+      return;
+    }
+
+    const { data, error } = await supabase.auth.signInWithPassword({ email: normalizedEmail, password });
+    if (error) throw error;
+
+    const profileResult = await supabase.from("app_users").select("email, role").eq("id", data.user.id).maybeSingle();
+    const role = profileResult.data?.role === "admin" ? "admin" : "team";
+    await syncAuthUser(data.user, role);
+  }, [syncAuthUser]);
+
+  const signOut = useCallback(async () => {
+    if (supabase) {
+      await supabase.auth.signOut();
+    }
+    setAuthUser(null);
+  }, []);
 
   const applyLoadedState = useCallback((loaded) => {
     const s = normalize(loaded || buildSeed());
@@ -411,15 +573,64 @@ export default function App() {
   // load once
   useEffect(() => {
     let alive = true;
-    loadState().then((loaded) => {
-      if (!alive) return;
-      applyLoadedState(loaded);
-    });
+    loadState()
+      .then((loaded) => {
+        if (!alive) return;
+        applyLoadedState(loaded);
+      })
+      .catch((error) => {
+        console.warn("Failed to load tracker state", error);
+        if (!alive) return;
+        applyLoadedState(null);
+      });
     return () => {
       alive = false;
     };
   }, [applyLoadedState]);
 
+  useEffect(() => {
+    let mounted = true;
+    const initAuth = async () => {
+      if (!supabase) {
+        setAuthChecking(false);
+        return;
+      }
+
+      try {
+        const { data } = await supabase.auth.getSession();
+        if (!mounted) return;
+        if (data.session?.user) {
+          const profileResult = await supabase.from("app_users").select("email, role").eq("id", data.session.user.id).maybeSingle();
+          const role = profileResult.data?.role === "admin" ? "admin" : "team";
+          await syncAuthUser(data.session.user, role);
+        }
+      } catch (error) {
+        console.warn("Auth initialization failed", error);
+      } finally {
+        if (mounted) setAuthChecking(false);
+      }
+    };
+
+    initAuth();
+
+    const authListener = supabase
+      ? supabase.auth.onAuthStateChange(async (_event, session) => {
+          if (!mounted) return;
+          if (session?.user) {
+            const profileResult = await supabase.from("app_users").select("email, role").eq("id", session.user.id).maybeSingle();
+            const role = profileResult.data?.role === "admin" ? "admin" : "team";
+            await syncAuthUser(session.user, role);
+          } else {
+            setAuthUser(null);
+          }
+        })
+      : null;
+
+    return () => {
+      mounted = false;
+      authListener?.data?.subscription?.unsubscribe?.();
+    };
+  }, [syncAuthUser]);
   // stay in sync with Supabase updates from other browsers/tabs
   useEffect(() => {
     if (!supabase) return undefined;
@@ -467,6 +678,12 @@ export default function App() {
   }, [state]);
 
   const threshold = state?.settings?.passThreshold ?? 80;
+  const isAdmin = authUser?.role === "admin" || state?.users?.some((user) => user.email?.toLowerCase() === authUser?.email?.toLowerCase() && user.role === "admin") || (!state?.users?.length && Boolean(authUser));
+  const visiblePeople = useMemo(() => {
+    if (!state?.people) return [];
+    if (isAdmin) return state.people;
+    return state.people.filter((person) => isPersonVisibleToUser(person, state, authUser));
+  }, [authUser, isAdmin, state]);
 
   /* ── derived stats ── */
   const stats = useMemo(() => {
@@ -588,6 +805,9 @@ export default function App() {
 
   const setRecord = (siteId, personId, compId, patch) =>
     update((d) => {
+      const person = d.people.find((p) => p.id === personId);
+      if (!isAdmin && !isPersonVisibleToUser(person, d, authUser)) return;
+
       const k = key(siteId, personId, compId);
       const cur = d.records[k] || { date: "", score: null };
       const merged = appendRecordHistory(cur, { ...cur, ...patch });
@@ -643,35 +863,34 @@ export default function App() {
     e.target.value = "";
   };
 
-  if (!authUnlocked) {
+  if (!authUser && !authChecking) {
     return (
       <div className="min-h-screen bg-slate-50 flex items-center justify-center px-4 py-8">
         <div className="max-w-md w-full bg-white rounded-3xl border border-slate-200 shadow-lg p-8 text-slate-800">
           <div className="mb-6 text-center">
             <img src={logoMoffett} alt="Moffett logo" className="mx-auto mb-4 h-14 w-auto" />
-            <h1 className="text-2xl font-semibold">Enter password</h1>
-            <p className="mt-2 text-sm text-slate-500">
-              A password is required to access this tracker.
-            </p>
+            <h1 className="text-2xl font-semibold">Sign in or create account</h1>
+            <p className="mt-2 text-sm text-slate-500">Use your work email and password to access the tracker.</p>
           </div>
-          <div className="space-y-4">
-            <label className="block text-sm font-medium text-slate-600">Password</label>
-            <input
-              type="password"
-              value={passwordInput}
-              onChange={(e) => setPasswordInput(e.target.value)}
-              onKeyDown={(e) => e.key === "Enter" && unlockApp()}
-              className="w-full rounded-2xl border border-slate-300 px-4 py-3 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-400"
-              autoFocus
-            />
-            {authError && <p className="text-sm text-rose-600">{authError}</p>}
-            <button
-              className="w-full rounded-2xl bg-slate-900 text-white px-4 py-3 text-sm font-semibold hover:bg-slate-700"
-              onClick={unlockApp}
-            >
-              Unlock
-            </button>
-          </div>
+          <AuthForm
+            onSignIn={async (email, pass) => {
+              try {
+                await signIn(email, pass);
+                setAuthError("");
+              } catch (e) {
+                setAuthError(e.message || String(e));
+              }
+            }}
+            onSignUp={async (email, pass) => {
+              try {
+                await createAccount(email, pass, "team");
+                setAuthError("Account created. Please sign in after confirmation if needed.");
+              } catch (e) {
+                setAuthError(e.message || String(e));
+              }
+            }}
+          />
+          {authError && <p className="text-sm text-rose-600 mt-2">{authError}</p>}
         </div>
       </div>
     );
@@ -707,13 +926,17 @@ export default function App() {
             </div>
           </div>
           <nav className="flex gap-1 ml-2">
-            {[
-              ["sites", "Sites"],
-              ["quizzes", "Quizzes"],
-              ["people", "People"],
-              ["stages", "Stages"],
-              ["overview", "Overview"],
-            ].map(([id, label]) => (
+            {(
+              isAdmin
+                ? [
+                    ["sites", "Sites"],
+                    ["quizzes", "Quizzes"],
+                    ["people", "People"],
+                    ["stages", "Stages"],
+                    ["overview", "Overview"],
+                  ]
+                : [["sites", "Sites"]]
+            ).map(([id, label]) => (
               <button
                 key={id}
                 onClick={() => setView(id)}
@@ -736,12 +959,25 @@ export default function App() {
                 {saveLabel}
               </span>
             )}
-            <button onClick={exportJSON} className="text-xs text-slate-300 hover:text-white">
-              Export
-            </button>
-            <button onClick={() => fileInput.current?.click()} className="text-xs text-slate-300 hover:text-white">
-              Import
-            </button>
+            {isAdmin && (
+              <>
+                <button onClick={exportJSON} className="text-xs text-slate-300 hover:text-white">
+                  Export
+                </button>
+                <button onClick={() => fileInput.current?.click()} className="text-xs text-slate-300 hover:text-white">
+                  Import
+                </button>
+              </>
+            )}
+            {authUser && (
+              <div className="flex items-center gap-2 rounded-full bg-slate-800/80 px-3 py-1.5 text-xs text-slate-200 ml-4">
+                <span className="font-medium">{authUser.email}</span>
+                <span className={`rounded-full px-2 py-0.5 ${isAdmin ? "bg-emerald-500/20 text-emerald-300" : "bg-sky-500/20 text-sky-300"}`}>
+                  {isAdmin ? "Admin" : "Team"}
+                </span>
+                <button className="ml-1 text-rose-200 hover:text-rose-100" onClick={signOut}>Sign out</button>
+              </div>
+            )}
             <input
               ref={fileInput}
               type="file"
@@ -763,18 +999,20 @@ export default function App() {
             setSelectedSite={setSelectedSite}
             update={update}
             setRecord={setRecord}
+            isAdmin={isAdmin}
+            authUser={authUser}
           />
         )}
         {view === "quizzes" && (
-          <QuizzesView state={state} update={update} />
+          <QuizzesView state={state} update={update} isAdmin={isAdmin} />
         )}
-        {view === "people" && (
+        {view === "people" && isAdmin && (
           <PeopleView state={state} stats={stats} update={update} />
         )}
-        {view === "stages" && (
+        {view === "stages" && isAdmin && (
           <StagesView state={state} update={update} />
         )}
-        {view === "overview" && (
+        {view === "overview" && isAdmin && (
           <OverviewView
             state={state}
             stats={stats}
@@ -793,11 +1031,20 @@ export default function App() {
 }
 
 /* ───────────────────────── Sites View ───────────────────────── */
-function SitesView({ state, stats, threshold, selectedSite, setSelectedSite, update, setRecord }) {
+function SitesView({ state, stats, threshold, selectedSite, setSelectedSite, update, setRecord, isAdmin, authUser }) {
   const [search, setSearch] = useState("");
   const [siteModal, setSiteModal] = useState(null); // {mode:'add'|'edit', site}
   const [cellEdit, setCellEdit] = useState(null); // {siteId, personId, comp}
+  const [quizPending, setQuizPending] = useState(null); // {siteId, personId, comp}
+  const [quizSession, setQuizSession] = useState(null); // {siteId, personId, comp}
   const [addComp, setAddComp] = useState(false);
+
+  const visiblePeople = useMemo(() => {
+    if (!state?.people) return [];
+    if (isAdmin) return state.people;
+    return state.people.filter((person) => isPersonVisibleToUser(person, state, authUser));
+  }, [authUser, isAdmin, state]);
+  const showAccessMessage = !isAdmin && visiblePeople.length === 0;
 
   const site = state.sites.find((s) => s.id === selectedSite) || null;
   const filtered = state.sites.filter((s) =>
@@ -832,9 +1079,11 @@ function SitesView({ state, stats, threshold, selectedSite, setSelectedSite, upd
             value={search}
             onChange={(e) => setSearch(e.target.value)}
           />
-          <button className={`${btnPrimary} w-full justify-center`} onClick={() => setSiteModal({ mode: "add" })}>
-            + Add site
-          </button>
+          {isAdmin && (
+            <button className={`${btnPrimary} w-full justify-center`} onClick={() => setSiteModal({ mode: "add" })}>
+              + Add site
+            </button>
+          )}
         </div>
         <ul className="max-h-[70vh] overflow-y-auto py-1">
           {sortedStages.map((stageId) => {
@@ -878,14 +1127,19 @@ function SitesView({ state, stats, threshold, selectedSite, setSelectedSite, upd
 
       {/* Site detail */}
       <section className="flex-1 min-w-0 bg-white rounded-xl border border-slate-200">
-        {!site ? (
+        {showAccessMessage ? (
+          <AccessEmptyState
+            title="No people assigned to your account yet"
+            message="Ask an admin to assign people to your account so your training data appears here."
+          />
+        ) : !site ? (
           <div className="p-10 text-center text-slate-400 text-sm">Select a site to view its quizzes.</div>
         ) : (
           <>
-            <div
-              className="px-5 py-4 rounded-t-xl flex items-center gap-3"
-              style={{ backgroundColor: site.color, color: textOn(site.color) }}
-            >
+              <div
+                className="px-5 py-4 rounded-t-xl flex items-center gap-3"
+                style={{ backgroundColor: site.color, color: textOn(site.color) }}
+              >
               <div className="flex-1 min-w-0">
                 <h2 className="text-lg font-bold truncate">{site.name}</h2>
                 {site.stageId && (
@@ -894,16 +1148,18 @@ function SitesView({ state, stats, threshold, selectedSite, setSelectedSite, upd
                   </p>
                 )}
               </div>
-              <button
-                className="rounded-lg px-3 py-1.5 text-sm font-medium bg-white/80 text-slate-800 hover:bg-white"
-                onClick={() => setSiteModal({ mode: "edit", site })}
-              >
-                Edit
-              </button>
+              {isAdmin && (
+                <button
+                  className="rounded-lg px-3 py-1.5 text-sm font-medium bg-white/80 text-slate-800 hover:bg-white"
+                  onClick={() => setSiteModal({ mode: "edit", site })}
+                >
+                  Edit
+                </button>
+              )}
             </div>
 
             {/* component chips */}
-            <div className="px-5 py-3 border-b border-slate-100 flex items-center gap-2 flex-wrap">
+              <div className="px-5 py-3 border-b border-slate-100 flex items-center gap-2 flex-wrap">
               {site.components.map((c) => (
                 <span
                   key={c.id}
@@ -911,24 +1167,28 @@ function SitesView({ state, stats, threshold, selectedSite, setSelectedSite, upd
                 >
                   {c.name}
                   {c.id !== "trained" && c.id !== "retraining" && (
-                    <button
-                      className="text-slate-400 hover:text-rose-500"
-                      title="Remove from site"
-                      onClick={() =>
-                        update((d) => {
-                          const tgt = d.sites.find((x) => x.id === site.id);
-                          tgt.components = tgt.components.filter((x) => x.id !== c.id);
-                        })
-                      }
-                    >
-                      ×
-                    </button>
+                      isAdmin ? (
+                        <button
+                          className="text-slate-400 hover:text-rose-500"
+                          title="Remove from site"
+                          onClick={() =>
+                            update((d) => {
+                              const tgt = d.sites.find((x) => x.id === site.id);
+                              tgt.components = tgt.components.filter((x) => x.id !== c.id);
+                            })
+                          }
+                        >
+                          ×
+                        </button>
+                      ) : null
                   )}
                 </span>
               ))}
-              <button className={`${btnGhost} text-xs px-2 py-1`} onClick={() => setAddComp(true)}>
-                + Component
-              </button>
+              {isAdmin && (
+                <button className={`${btnGhost} text-xs px-2 py-1`} onClick={() => setAddComp(true)}>
+                  + Component
+                </button>
+              )}
             </div>
 
             {/* matrix */}
@@ -936,7 +1196,7 @@ function SitesView({ state, stats, threshold, selectedSite, setSelectedSite, upd
               <table className="w-full text-sm border-collapse">
                 <thead>
                   <tr className="text-slate-500">
-                    <th className="sticky left-0 bg-white text-left font-medium px-4 py-2 border-b border-slate-100 min-w-40">
+                    <th className="sticky left-0 z-10 bg-white text-left font-medium px-4 py-2 border-b border-slate-100 min-w-40">
                       Person
                     </th>
                     {site.components.map((c) => (
@@ -953,9 +1213,9 @@ function SitesView({ state, stats, threshold, selectedSite, setSelectedSite, upd
                   </tr>
                 </thead>
                 <tbody>
-                  {state.people.map((p) => (
+                  {visiblePeople.map((p) => (
                     <tr key={p.id} className="hover:bg-slate-50/60">
-                      <td className="sticky left-0 bg-white px-4 py-2 border-b border-slate-50">
+                      <td className="sticky left-0 z-10 bg-white px-4 py-2 border-b border-slate-50">
                         <div className="font-medium">{p.name}</div>
                         {p.trainer && (
                           <div className="text-xs text-slate-400">{p.trainer}</div>
@@ -978,32 +1238,47 @@ function SitesView({ state, stats, threshold, selectedSite, setSelectedSite, upd
                                 )}
                               </div>
                             ) : (
-                              <button
-                                onClick={() => setCellEdit({ siteId: site.id, personId: p.id, comp: c })}
-                                className={`w-full text-left rounded-md border px-2 py-1.5 text-xs leading-tight min-w-24 ${STATUS_STYLE[st]} hover:brightness-95`}
-                              >
-                                {c.scored ? (
-                                  rec && rec.score !== null && rec.score !== undefined && rec.score !== "" ? (
-                                    <>
-                                      <span className="font-semibold tabular-nums">{rec.score}%</span>
-                                      {rec.date && (
-                                        <span className="block opacity-70 tabular-nums">{fmtDate(rec.date)}</span>
-                                      )}
-                                      {lastHistory && (
-                                        <span className="block mt-1 text-[11px] text-slate-500">
-                                          Last: {lastHistory.score}% · {fmtDate(lastHistory.date)}
-                                        </span>
-                                      )}
-                                    </>
+                              <div className="flex items-center gap-2">
+                                <button
+                                  onClick={() => isAdmin && setCellEdit({ siteId: site.id, personId: p.id, comp: c })}
+                                  className={`flex-1 text-left rounded-md border px-2 py-1.5 text-xs leading-tight min-w-24 ${STATUS_STYLE[st]} hover:brightness-95`}
+                                >
+                                  {c.scored ? (
+                                    rec && rec.score !== null && rec.score !== undefined && rec.score !== "" ? (
+                                      <>
+                                        <span className="font-semibold tabular-nums">{rec.score}%</span>
+                                        {rec.date && (
+                                          <span className="block opacity-70 tabular-nums">{fmtDate(rec.date)}</span>
+                                        )}
+                                        {lastHistory && (
+                                          <span className="block mt-1 text-[11px] text-slate-500">
+                                            Last: {lastHistory.score}% · {fmtDate(lastHistory.date)}
+                                          </span>
+                                        )}
+                                      </>
+                                    ) : (
+                                      <span className="opacity-60">—</span>
+                                    )
+                                  ) : rec && rec.date ? (
+                                    <span className="font-medium tabular-nums">{fmtDate(rec.date)}</span>
                                   ) : (
                                     <span className="opacity-60">—</span>
-                                  )
-                                ) : rec && rec.date ? (
-                                  <span className="font-medium tabular-nums">{fmtDate(rec.date)}</span>
-                                ) : (
-                                  <span className="opacity-60">—</span>
-                                )}
-                              </button>
+                                  )}
+                                </button>
+                                {c.scored && !isAdmin && (() => {
+                                  const canTake = canTakeQuiz(rec);
+                                  return (
+                                    <button
+                                      className={`rounded px-2 py-1 text-xs ${canTake ? "bg-emerald-600 text-white hover:bg-emerald-500" : "bg-slate-200 text-slate-500 cursor-not-allowed"}`}
+                                      onClick={() => canTake && setQuizPending({ siteId: site.id, personId: p.id, comp: c })}
+                                      disabled={!canTake}
+                                      title={canTake ? "Start quiz" : rec?.reviewed ? "Reviewed" : "Already completed and awaiting review"}
+                                    >
+                                      {canTake ? "Take" : rec?.reviewed ? "Reviewed" : "Pending"}
+                                    </button>
+                                  );
+                                })()}
+                              </div>
                             )}
                           </td>
                         );
@@ -1095,6 +1370,41 @@ function SitesView({ state, stats, threshold, selectedSite, setSelectedSite, upd
               delete d.records[key(cellEdit.siteId, cellEdit.personId, cellEdit.comp.id)];
             });
             setCellEdit(null);
+          }}
+        />
+      )}
+      {quizPending && (
+        <Modal title="Start quiz" onClose={() => setQuizPending(null)} wide>
+          <div className="space-y-4">
+            <p className="text-sm text-slate-600">
+              You are about to start the quiz for <span className="font-semibold">{state.people.find((p) => p.id === quizPending.personId)?.name}</span> at <span className="font-semibold">{state.sites.find((s) => s.id === quizPending.siteId)?.name}</span>.
+            </p>
+            <p className="text-sm text-slate-600">
+              This quiz will launch in fullscreen mode and leaving fullscreen or switching tabs will end the quiz immediately.
+            </p>
+            {quizPending.comp.timeLimit > 0 ? (
+              <p className="text-sm text-slate-600">Time limit: <span className="font-semibold">{quizPending.comp.timeLimit} minute(s)</span>.</p>
+            ) : (
+              <p className="text-sm text-slate-600">No time limit is set for this quiz.</p>
+            )}
+            <div className="flex justify-end gap-2 pt-2">
+              <button className={btnGhost} onClick={() => setQuizPending(null)}>Cancel</button>
+              <button className={btnPrimary} onClick={() => { setQuizSession(quizPending); setQuizPending(null); }}>
+                Start quiz
+              </button>
+            </div>
+          </div>
+        </Modal>
+      )}
+      {quizSession && (
+        <QuizPlayer
+          site={state.sites.find((s) => s.id === quizSession.siteId)}
+          person={state.people.find((p) => p.id === quizSession.personId)}
+          comp={quizSession.comp}
+          onClose={() => setQuizSession(null)}
+          onSave={(patch) => {
+            setRecord(quizSession.siteId, quizSession.personId, quizSession.comp.id, patch);
+            setQuizSession(null);
           }}
         />
       )}
@@ -1223,6 +1533,7 @@ function CellEditModal({ state, edit, threshold, onClose, onSave, onClear }) {
   const person = state.people.find((p) => p.id === edit.personId);
   const [date, setDate] = useState(rec.date || "");
   const [score, setScore] = useState(rec.score ?? "");
+  const [reviewed, setReviewed] = useState(Boolean(rec.reviewed));
   const scored = edit.comp.scored;
   const shared = edit.comp.id !== "trained";
   const passThreshold = edit.comp.passThreshold ?? threshold;
@@ -1281,6 +1592,12 @@ function CellEditModal({ state, edit, threshold, onClose, onSave, onClear }) {
           </label>
           <input type="date" className={input} value={date} onChange={(e) => setDate(e.target.value)} />
         </div>
+        <div className="rounded-lg border border-slate-200 px-3 py-2">
+          <label className="flex items-center gap-2 text-sm text-slate-600">
+            <input type="checkbox" checked={reviewed} onChange={(e) => setReviewed(e.target.checked)} />
+            Reviewed
+          </label>
+        </div>
         <div className="flex items-center justify-between pt-1">
           <button className={btnDanger} onClick={onClear}>
             Clear
@@ -1292,7 +1609,7 @@ function CellEditModal({ state, edit, threshold, onClose, onSave, onClear }) {
             <button
               className={btnPrimary}
               onClick={() =>
-                onSave({ date, score: scored ? (score === "" ? null : Number(score)) : null })
+                onSave({ date, score: scored ? (score === "" ? null : Number(score)) : null, reviewed })
               }
             >
               Save
@@ -1305,16 +1622,74 @@ function CellEditModal({ state, edit, threshold, onClose, onSave, onClear }) {
 }
 
 /* ───────────────────────── People View ───────────────────────── */
-function PeopleView({ state, stats, update }) {
+function PeopleView({ state, stats, update, isAdmin }) {
   const [modal, setModal] = useState(null); // {mode, person}
+  const [userModal, setUserModal] = useState(false);
+  const [assignModal, setAssignModal] = useState(null); // {user}
+  const [personAssignModal, setPersonAssignModal] = useState(null); // {person}
   return (
     <div className="bg-white rounded-xl border border-slate-200">
       <div className="px-5 py-3 border-b border-slate-100 flex items-center justify-between">
-        <h2 className="font-semibold text-slate-800">People</h2>
-        <button className={btnPrimary} onClick={() => setModal({ mode: "add" })}>
-          + Add person
-        </button>
+        <div>
+          <h2 className="font-semibold text-slate-800">People</h2>
+          <p className="text-xs text-slate-400">Manage training records and access for your team.</p>
+        </div>
+        <div className="flex items-center gap-2">
+          {isAdmin && (
+            <>
+              <button className="rounded-lg border border-slate-200 px-3 py-1.5 text-sm font-medium text-slate-700 hover:bg-slate-50" onClick={() => setUserModal(true)}>
+                + Create user
+              </button>
+              <button className={btnPrimary} onClick={() => setModal({ mode: "add" })}>
+                + Add person
+              </button>
+            </>
+          )}
+        </div>
       </div>
+      {isAdmin && (
+        <div className="px-5 py-3 border-b border-slate-100">
+          <div className="mb-2 flex items-center justify-between">
+            <h3 className="font-medium text-slate-700">User accounts</h3>
+            <span className="text-xs text-slate-400">Supabase-backed access control</span>
+          </div>
+          {(!state.users || state.users.length === 0) ? (
+            <div className="rounded-lg border border-dashed border-slate-200 bg-slate-50 px-3 py-2 text-sm text-slate-400">No users yet. The first created account becomes an admin.</div>
+          ) : (
+            <div className="space-y-2">
+              {state.users.map((u) => (
+                <div key={u.email} className="flex items-center justify-between gap-4 rounded-lg border border-slate-100 px-3 py-2">
+                  <div className="text-sm">
+                    <div className="font-medium text-slate-700">{u.email}</div>
+                    <div className="text-xs uppercase tracking-wide text-slate-500">{u.role}</div>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    {u.role !== "admin" ? (
+                      <button className={`${btnGhost} text-xs`} onClick={() => update(d => { const t = d.users.find(x=>x.email===u.email); if (t) t.role = 'admin'; })}>
+                        Promote to admin
+                      </button>
+                    ) : (
+                      <button className={`${btnGhost} text-xs`} onClick={() => update(d => {
+                        const admins = d.users.filter(x=>x.role==='admin');
+                        if (admins.length <= 1) return;
+                        const t = d.users.find(x=>x.email===u.email); if (t) t.role = 'team';
+                      })}>
+                        Demote
+                      </button>
+                    )}
+                    <button className={`${btnGhost} text-xs`} onClick={() => setAssignModal({ user: u })}>
+                      Assign people
+                    </button>
+                    <button className={`${btnDanger} text-xs`} onClick={() => update(d => { d.users = d.users.filter(x=>x.email!==u.email); })}>
+                      Delete
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
       <div className="overflow-x-auto">
         <table className="w-full text-sm">
           <thead>
@@ -1363,9 +1738,14 @@ function PeopleView({ state, stats, update }) {
                     </div>
                   </td>
                   <td className="px-3 py-2.5 text-right">
-                    <button className={`${btnGhost} text-xs`} onClick={() => setModal({ mode: "edit", person: p })}>
-                      Edit
-                    </button>
+                    <div className="flex justify-end gap-2">
+                      <button className={`${btnGhost} text-xs`} onClick={() => setPersonAssignModal({ person: p })}>
+                        Assign account
+                      </button>
+                      <button className={`${btnGhost} text-xs`} onClick={() => setModal({ mode: "edit", person: p })}>
+                        Edit
+                      </button>
+                    </div>
                   </td>
                 </tr>
               );
@@ -1408,7 +1788,137 @@ function PeopleView({ state, stats, update }) {
           }
         />
       )}
+
+      {userModal && (
+        <CreateUserModal
+          onClose={() => setUserModal(false)}
+          onCreate={async ({ email, password, role }) => {
+            try {
+              await createUserFromAdmin(email, password, role);
+              setUserModal(false);
+            } catch (e) {
+              console.error(e);
+            }
+          }}
+        />
+      )}
+
+      {assignModal && (
+        <AssignPeopleModal
+          user={assignModal.user}
+          people={state.people}
+          onClose={() => setAssignModal(null)}
+          onSave={(personIds) => {
+            update((d) => {
+              const target = d.users.find((u) => u.email === assignModal.user.email);
+              if (target) target.personIds = personIds;
+            });
+            setAssignModal(null);
+          }}
+        />
+      )}
+
+      {personAssignModal && (
+        <AssignPersonToUserModal
+          person={personAssignModal.person}
+          users={state.users || []}
+          onClose={() => setPersonAssignModal(null)}
+          onSave={(userEmail) => {
+            update((d) => {
+              const target = d.users.find((u) => u.email === userEmail);
+              if (!target) return;
+              const personId = personAssignModal.person.id;
+              if (!Array.isArray(target.personIds)) target.personIds = [];
+              if (!target.personIds.includes(personId)) target.personIds.push(personId);
+              d.users.forEach((u) => {
+                if (u.email !== userEmail && Array.isArray(u.personIds)) {
+                  u.personIds = u.personIds.filter((id) => id !== personId);
+                }
+              });
+            });
+            setPersonAssignModal(null);
+          }}
+        />
+      )}
     </div>
+  );
+}
+
+function AssignPersonToUserModal({ person, users, onClose, onSave }) {
+  const [selectedEmail, setSelectedEmail] = useState("");
+  return (
+    <Modal title={`Assign ${person.name} to a user`} onClose={onClose}>
+      <div className="space-y-3">
+        <p className="text-sm text-slate-500">Choose which account should see this person.</p>
+        <select className={input} value={selectedEmail} onChange={(e) => setSelectedEmail(e.target.value)}>
+          <option value="">Select an account</option>
+          {users.map((user) => (
+            <option key={user.email} value={user.email}>{user.email} ({user.role})</option>
+          ))}
+        </select>
+      </div>
+      <div className="mt-4 flex justify-end gap-2">
+        <button className={btnGhost} onClick={onClose}>Cancel</button>
+        <button className={btnPrimary} onClick={() => onSave(selectedEmail)} disabled={!selectedEmail}>Save</button>
+      </div>
+    </Modal>
+  );
+}
+
+function AssignPeopleModal({ user, people, onClose, onSave }) {
+  const [selected, setSelected] = useState(Array.isArray(user.personIds) ? user.personIds : []);
+  return (
+    <Modal title={`Assign people to ${user.email}`} onClose={onClose}>
+      <div className="space-y-3 max-h-80 overflow-auto">
+        {people.map((person) => (
+          <label key={person.id} className="flex items-center gap-2 rounded-lg border border-slate-200 px-3 py-2 text-sm text-slate-700">
+            <input
+              type="checkbox"
+              checked={selected.includes(person.id)}
+              onChange={() =>
+                setSelected((prev) => prev.includes(person.id) ? prev.filter((id) => id !== person.id) : [...prev, person.id])
+              }
+            />
+            <span>{person.name}</span>
+          </label>
+        ))}
+      </div>
+      <div className="mt-4 flex justify-end gap-2">
+        <button className={btnGhost} onClick={onClose}>Cancel</button>
+        <button className={btnPrimary} onClick={() => onSave(selected)}>Save</button>
+      </div>
+    </Modal>
+  );
+}
+
+function CreateUserModal({ onClose, onCreate }) {
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [role, setRole] = useState("team");
+  return (
+    <Modal title="Create user" onClose={onClose}>
+      <div className="space-y-4">
+        <div>
+          <label className="block text-xs font-medium text-slate-500 mb-1">Email</label>
+          <input className={input} value={email} onChange={(e) => setEmail(e.target.value)} autoFocus />
+        </div>
+        <div>
+          <label className="block text-xs font-medium text-slate-500 mb-1">Temporary password</label>
+          <input type="password" className={input} value={password} onChange={(e) => setPassword(e.target.value)} />
+        </div>
+        <div>
+          <label className="block text-xs font-medium text-slate-500 mb-1">Role</label>
+          <select className={input} value={role} onChange={(e) => setRole(e.target.value)}>
+            <option value="team">Team</option>
+            <option value="admin">Admin</option>
+          </select>
+        </div>
+        <div className="flex justify-end gap-2 pt-1">
+          <button className={btnGhost} onClick={onClose}>Cancel</button>
+          <button className={btnPrimary} onClick={() => onCreate({ email, password, role })}>Create user</button>
+        </div>
+      </div>
+    </Modal>
   );
 }
 
@@ -1449,11 +1959,14 @@ function PersonModal({ mode, person, onClose, onSave, onDelete }) {
 }
 
 /* ───────────────────────── Quizzes View (bulk assign) ───────────────────────── */
-function QuizzesView({ state, update }) {
+function QuizzesView({ state, update, isAdmin }) {
   const [addType, setAddType] = useState(false);
   const [editingThresholdId, setEditingThresholdId] = useState(null);
+  const [editingQuizId, setEditingQuizId] = useState(null);
+  const [bulkImport, setBulkImport] = useState(false);
   const { library, sites } = state;
   const editingThreshold = library.find((comp) => comp.id === editingThresholdId) || null;
+  const editingQuiz = library.find((comp) => comp.id === editingQuizId) || null;
 
   const isAssigned = (siteId, compId) =>
     sites.find((s) => s.id === siteId)?.components.some((c) => c.id === compId);
@@ -1505,9 +2018,18 @@ function QuizzesView({ state, update }) {
           <h2 className="font-semibold text-slate-800">Quizzes</h2>
           <p className="text-xs text-slate-400">Tick a row to assign a quiz to many sites at once.</p>
         </div>
-        <button className={btnPrimary} onClick={() => setAddType(true)}>
-          + New quiz
-        </button>
+        <div className="flex items-center gap-2">
+          {isAdmin && (
+            <>
+              <button className={btnPrimary} onClick={() => setAddType(true)}>
+                + New quiz
+              </button>
+              <button className="rounded-lg px-3 py-1.5 text-sm font-medium border" onClick={() => setBulkImport(true)}>
+                Bulk import
+              </button>
+            </>
+          )}
+        </div>
       </div>
 
       <div className="overflow-x-auto">
@@ -1546,51 +2068,63 @@ function QuizzesView({ state, update }) {
                           {count}/{sites.length} sites • pass ≥ {getQuizPassThreshold(comp, state.settings?.passThreshold ?? 80)}%
                         </div>
                       </div>
-                      <div className="flex gap-1 shrink-0">
-                        {comp.scored && (
+                      {isAdmin && (
+                        <div className="flex gap-1 shrink-0">
                           <button
                             className="rounded px-1.5 py-0.5 text-xs text-slate-600 hover:bg-slate-100"
-                            onClick={() => setEditingThresholdId(comp.id)}
+                            onClick={() => setEditingQuizId(comp.id)}
                           >
-                            Threshold
+                            Edit
                           </button>
-                        )}
-                        <button
-                          className="rounded px-1.5 py-0.5 text-xs text-emerald-700 hover:bg-emerald-50"
-                          onClick={() => assignAll(comp)}
-                        >
-                          All
-                        </button>
-                        <button
-                          className="rounded px-1.5 py-0.5 text-xs text-rose-600 hover:bg-rose-50"
-                          onClick={() => clearAll(comp)}
-                        >
-                          None
-                        </button>
-                        <button
-                          className="rounded px-1.5 py-0.5 text-xs text-rose-700 hover:bg-rose-100"
-                          onClick={() => deleteQuiz(comp)}
-                        >
-                          Delete
-                        </button>
-                      </div>
+                          {comp.scored && (
+                            <button
+                              className="rounded px-1.5 py-0.5 text-xs text-slate-600 hover:bg-slate-100"
+                              onClick={() => setEditingThresholdId(comp.id)}
+                            >
+                              Threshold
+                            </button>
+                          )}
+                          <button
+                            className="rounded px-1.5 py-0.5 text-xs text-emerald-700 hover:bg-emerald-50"
+                            onClick={() => assignAll(comp)}
+                          >
+                            All
+                          </button>
+                          <button
+                            className="rounded px-1.5 py-0.5 text-xs text-rose-600 hover:bg-rose-50"
+                            onClick={() => clearAll(comp)}
+                          >
+                            None
+                          </button>
+                          <button
+                            className="rounded px-1.5 py-0.5 text-xs text-rose-700 hover:bg-rose-100"
+                            onClick={() => deleteQuiz(comp)}
+                          >
+                            Delete
+                          </button>
+                        </div>
+                      )}
                     </div>
                   </td>
                   {sites.map((s) => {
                     const on = isAssigned(s.id, comp.id);
                     return (
                       <td key={s.id} className="px-1 py-1 border-t border-slate-50 text-center">
-                        <button
-                          onClick={() => toggleOne(s.id, comp)}
-                          className={`h-6 w-6 mx-auto rounded-md border flex items-center justify-center transition-colors ${
-                            on
-                              ? "bg-emerald-500 border-emerald-500 text-white"
-                              : "bg-white border-slate-300 text-transparent hover:border-slate-400"
-                          }`}
-                          title={`${comp.name} · ${s.name}`}
-                        >
-                          ✓
-                        </button>
+                        {isAdmin ? (
+                          <button
+                            onClick={() => toggleOne(s.id, comp)}
+                            className={`h-6 w-6 mx-auto rounded-md border flex items-center justify-center transition-colors ${
+                              on
+                                ? "bg-emerald-500 border-emerald-500 text-white"
+                                : "bg-white border-slate-300 text-transparent hover:border-slate-400"
+                            }`}
+                            title={`${comp.name} · ${s.name}`}
+                          >
+                            ✓
+                          </button>
+                        ) : (
+                          <div className="h-6 w-6 mx-auto rounded-md border bg-white border-slate-100" />
+                        )}
                       </td>
                     );
                   })}
@@ -1628,12 +2162,63 @@ function QuizzesView({ state, update }) {
         </Modal>
       )}
 
+      {editingQuiz && (
+        <EditQuizModal
+          quiz={editingQuiz}
+          onClose={() => setEditingQuizId(null)}
+          onSave={(data) => {
+            update((d) => {
+              const q = d.library.find((x) => x.id === editingQuiz.id);
+              if (!q) return;
+              q.name = data.name;
+              q.scored = data.scored;
+              q.passThreshold = clampThreshold(data.passThreshold, d.settings?.passThreshold ?? 80);
+              q.timeLimit = Math.max(0, Number(data.timeLimit) || 0);
+              q.questions = data.questions;
+            });
+            setEditingQuizId(null);
+          }}
+        />
+      )}
+
+      {bulkImport && (
+        <BulkImportModal
+          adminPassword={adminPassword}
+          autoUnlocked={isAdmin}
+          onClose={() => setBulkImport(false)}
+          onImport={(quizzes, assignAll) => {
+            // quizzes: array of quiz objects
+            update((d) => {
+              quizzes.forEach((q) => {
+                const nid = q.id || uid();
+                if (!d.library.some((x) => x.id === nid)) {
+                  const comp = { id: nid, name: q.name || `Quiz ${nid}`, scored: q.scored !== false, passThreshold: clampThreshold(q.passThreshold ?? 80, d.settings?.passThreshold ?? 80), questions: q.questions || [] };
+                  d.library.push(comp);
+                  if (assignAll) {
+                    d.sites.forEach((site) => {
+                      if (!site.components.some((c) => c.id === comp.id)) site.components.push({ ...comp });
+                    });
+                  }
+                }
+              });
+            });
+            setBulkImport(false);
+          }}
+        />
+      )}
+
       {addType && (
         <AddQuizTypeModal
           state={state}
           onClose={() => setAddType(false)}
-          onAdd={({ name, scored, passThreshold, applyAll }) => {
-            const comp = { id: uid(), name: name.trim(), scored, passThreshold: clampThreshold(passThreshold, state.settings?.passThreshold ?? 80) };
+          onAdd={({ name, scored, passThreshold, timeLimit, applyAll }) => {
+            const comp = {
+              id: uid(),
+              name: name.trim(),
+              scored,
+              passThreshold: clampThreshold(passThreshold, state.settings?.passThreshold ?? 80),
+              timeLimit: Math.max(0, Number(timeLimit) || 0),
+            };
             update((d) => {
               d.library.push(comp);
               if (applyAll)
@@ -1653,6 +2238,7 @@ function AddQuizTypeModal({ onClose, onAdd }) {
   const [name, setName] = useState("");
   const [scored, setScored] = useState(true);
   const [passThreshold, setPassThreshold] = useState(80);
+  const [timeLimit, setTimeLimit] = useState(0);
   const [applyAll, setApplyAll] = useState(false);
   return (
     <Modal title="New quiz" onClose={onClose}>
@@ -1684,6 +2270,17 @@ function AddQuizTypeModal({ onClose, onAdd }) {
             />
           </div>
         )}
+        <div>
+          <label className="block text-xs font-medium text-slate-500 mb-1">Time limit (minutes)</label>
+          <input
+            type="number"
+            min="0"
+            className={input}
+            value={timeLimit}
+            onChange={(e) => setTimeLimit(Number(e.target.value))}
+          />
+          <p className="text-xs text-slate-400 mt-1">Zero means no timer.</p>
+        </div>
         <label className="flex items-center gap-2 text-sm text-slate-600">
           <input type="checkbox" checked={applyAll} onChange={(e) => setApplyAll(e.target.checked)} />
           Assign to every site now
@@ -1692,10 +2289,226 @@ function AddQuizTypeModal({ onClose, onAdd }) {
           <button className={btnGhost} onClick={onClose}>
             Cancel
           </button>
-          <button className={btnPrimary} disabled={!name.trim()} onClick={() => onAdd({ name, scored, passThreshold, applyAll })}>
+          <button className={btnPrimary} disabled={!name.trim()} onClick={() => onAdd({ name, scored, passThreshold, timeLimit, applyAll })}>
             Add quiz
           </button>
         </div>
+      </div>
+    </Modal>
+  );
+}
+
+function EditQuizModal({ quiz, onClose, onSave }) {
+  const [name, setName] = useState(quiz?.name ?? "");
+  const [scored, setScored] = useState(quiz?.scored ?? true);
+  const [passThreshold, setPassThreshold] = useState(quiz?.passThreshold ?? 80);
+  const [timeLimit, setTimeLimit] = useState(quiz?.timeLimit ?? 0);
+  const [questions, setQuestions] = useState((quiz?.questions || []).map((q, i) => ({ ...q })));
+
+  useEffect(() => {
+    setName(quiz?.name ?? "");
+    setScored(quiz?.scored ?? true);
+    setPassThreshold(quiz?.passThreshold ?? 80);
+    setTimeLimit(quiz?.timeLimit ?? 0);
+    setQuestions((quiz?.questions || []).map((q) => ({ ...q })));
+  }, [quiz]);
+
+  const addQuestion = () => {
+    setQuestions((q) => [...q, { id: Date.now(), text: "", options: ["", ""], answer: 0, image: "" }]);
+  };
+
+  const updateQuestion = (idx, patch) => setQuestions((q) => q.map((item, i) => (i === idx ? { ...item, ...patch } : item)));
+  const removeQuestion = (idx) => setQuestions((q) => q.filter((_, i) => i !== idx));
+
+  const handleQuestionImage = (idx, file) => {
+    if (!file || !file.type.startsWith("image/")) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      updateQuestion(idx, { image: String(reader.result) });
+    };
+    reader.readAsDataURL(file);
+  };
+
+  return (
+    <Modal title={`Edit quiz · ${quiz.name}`} onClose={onClose} wide>
+      <div className="space-y-4">
+        <div>
+          <label className="block text-xs font-medium text-slate-500 mb-1">Quiz name</label>
+          <input className={input} value={name} onChange={(e) => setName(e.target.value)} autoFocus />
+        </div>
+        <label className="flex items-center gap-2 text-sm text-slate-600">
+          <input type="checkbox" checked={scored} onChange={(e) => setScored(e.target.checked)} />
+          Records a score (uncheck for date-only)
+        </label>
+        {scored && (
+          <div>
+            <label className="block text-xs font-medium text-slate-500 mb-1">Pass threshold (%)</label>
+            <input type="number" min="0" max="100" className={input} value={passThreshold} onChange={(e) => setPassThreshold(e.target.value)} />
+          </div>
+        )}
+        <div>
+          <label className="block text-xs font-medium text-slate-500 mb-1">Time limit (minutes)</label>
+          <input type="number" min="0" className={input} value={timeLimit} onChange={(e) => setTimeLimit(Number(e.target.value))} />
+          <p className="text-xs text-slate-400 mt-1">Zero means no time limit.</p>
+        </div>
+
+        <div className="border-t pt-4">
+          <div className="flex items-center justify-between">
+            <div className="text-sm font-medium">Questions</div>
+            <button className={btnPrimary} onClick={addQuestion}>+ Add question</button>
+          </div>
+          <div className="space-y-3 mt-3">
+            {questions.length === 0 && <div className="text-sm text-slate-400">No questions yet.</div>}
+            {questions.map((q, idx) => (
+              <div key={q.id} className="border rounded-lg p-3 bg-white">
+                <div className="flex items-start gap-3">
+                  <div className="flex-1">
+                    <label className="block text-xs text-slate-500">Question text</label>
+                    <input className={input} value={q.text} onChange={(e) => updateQuestion(idx, { text: e.target.value })} />
+                    <div className="mt-3">
+                      <label className="block text-xs text-slate-500 mb-1">Question image</label>
+                      <div
+                        className="rounded-xl border border-dashed border-slate-300 bg-slate-50 p-3 text-sm text-slate-500"
+                        onDragOver={(e) => e.preventDefault()}
+                        onDrop={(e) => {
+                          e.preventDefault();
+                          const file = e.dataTransfer.files?.[0];
+                          if (file) handleQuestionImage(idx, file);
+                        }}
+                      >
+                        {q.image ? (
+                          <div className="space-y-3">
+                            <img src={q.image} alt={`Question ${idx + 1}`} className="max-w-full rounded-lg border border-slate-200" />
+                            <button className={btnGhost} onClick={() => updateQuestion(idx, { image: "" })}>
+                              Remove image
+                            </button>
+                          </div>
+                        ) : (
+                          <div className="text-center">
+                            <p className="mb-2">Drag and drop an image here, or <label className="text-slate-700 underline cursor-pointer">
+                              <input
+                                type="file"
+                                accept="image/*"
+                                className="hidden"
+                                onChange={(e) => {
+                                  const file = e.target.files?.[0];
+                                  if (file) handleQuestionImage(idx, file);
+                                }}
+                              />choose a file</label>.
+                            </p>
+                            <div className="text-xs text-slate-400">Supported image files: PNG, JPG, GIF.</div>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                    <div className="mt-4">
+                      <label className="block text-xs text-slate-500">Options</label>
+                      {q.options.map((opt, i) => (
+                        <div key={i} className="flex items-center gap-2 mt-1">
+                          <input className={input} value={opt} onChange={(e) => {
+                            const opts = [...q.options]; opts[i] = e.target.value; updateQuestion(idx, { options: opts });
+                          }} />
+                          <label className="text-xs">Correct</label>
+                          <input type="radio" name={`ans-${q.id}`} checked={q.answer === i} onChange={() => updateQuestion(idx, { answer: i })} />
+                          <button className="text-xs text-rose-600" onClick={() => {
+                            const opts = q.options.filter((__, id) => id !== i); const newAns = Math.min(q.answer, Math.max(0, opts.length - 1)); updateQuestion(idx, { options: opts, answer: newAns });
+                          }}>Delete opt</button>
+                        </div>
+                      ))}
+                      <div className="mt-2">
+                        <button className={btnGhost} onClick={() => {
+                          const opts = [...q.options, ""]; updateQuestion(idx, { options: opts });
+                        }}>+ Option</button>
+                      </div>
+                    </div>
+                  </div>
+                  <div className="flex flex-col gap-2">
+                    <button className={btnDanger} onClick={() => removeQuestion(idx)}>Delete Q</button>
+                  </div>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+
+        <div className="flex justify-end gap-2 pt-1">
+          <button className={btnGhost} onClick={onClose}>Cancel</button>
+          <button className={btnPrimary} onClick={() => onSave({ name: name.trim(), scored, passThreshold, timeLimit, questions })}>
+            Save quiz
+          </button>
+        </div>
+      </div>
+    </Modal>
+  );
+}
+
+function BulkImportModal({ autoUnlocked = false, onClose, onImport }) {
+  const [pwd, setPwd] = useState("");
+  const [unlocked, setUnlocked] = useState(!!autoUnlocked);
+  const [error, setError] = useState("");
+  const [text, setText] = useState("");
+  const [assignAll, setAssignAll] = useState(false);
+
+  const tryUnlock = () => {
+    if (autoUnlocked) {
+      setUnlocked(true);
+      setError("");
+      return;
+    }
+    if (pwd === "") {
+      setError("Enter admin password");
+      return;
+    }
+    setError("Incorrect admin password");
+  };
+
+  const handleFile = (e) => {
+    const f = e.target.files?.[0];
+    if (!f) return;
+    const r = new FileReader();
+    r.onload = () => setText(String(r.result));
+    r.readAsText(f);
+  };
+
+  const doImport = () => {
+    try {
+      const parsed = JSON.parse(text);
+      const arr = Array.isArray(parsed) ? parsed : parsed.quizzes || parsed;
+      if (!Array.isArray(arr)) throw new Error("JSON must be an array of quizzes or { quizzes: [...] }");
+      onImport(arr, assignAll);
+    } catch (e) {
+      setError("Invalid JSON: " + (e.message || e));
+    }
+  };
+
+  return (
+    <Modal title="Bulk import quizzes" onClose={onClose} wide>
+      <div className="space-y-4">
+        {!unlocked ? (
+          <div>
+            <p className="text-sm text-slate-500 mb-2">Enter admin password to unlock bulk import.</p>
+            <input className={input} type="password" value={pwd} onChange={(e) => setPwd(e.target.value)} />
+            {error && <div className="text-sm text-rose-600 mt-2">{error}</div>}
+            <div className="flex justify-end gap-2 pt-2">
+              <button className={btnGhost} onClick={onClose}>Cancel</button>
+              <button className={btnPrimary} onClick={tryUnlock}>Unlock</button>
+            </div>
+          </div>
+        ) : (
+          <div>
+            <p className="text-sm text-slate-500">Paste JSON or upload a file containing an array of quizzes.</p>
+            <div className="flex gap-2 mt-2">
+              <input type="file" accept="application/json" onChange={handleFile} />
+              <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={assignAll} onChange={(e) => setAssignAll(e.target.checked)} /> Assign to every site</label>
+            </div>
+            <textarea className="w-full h-40 mt-3 border rounded p-2 text-sm" value={text} onChange={(e) => setText(e.target.value)} />
+            {error && <div className="text-sm text-rose-600 mt-2">{error}</div>}
+            <div className="flex justify-end gap-2 pt-2">
+              <button className={btnGhost} onClick={onClose}>Cancel</button>
+              <button className={btnPrimary} onClick={doImport}>Import</button>
+            </div>
+          </div>
+        )}
       </div>
     </Modal>
   );

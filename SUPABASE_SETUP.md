@@ -9,13 +9,31 @@ create table if not exists public.tracker_state (
   value text not null,
   updated_at timestamptz default now()
 );
+
+create table if not exists public.app_users (
+  id uuid primary key references auth.users(id) on delete cascade,
+  email text not null unique,
+  role text not null default 'team',
+  created_at timestamptz default now()
+);
 ```
 
-3. Copy [.env.example](.env.example) to .env and fill in your values:
+3. Add a simple policy so authenticated users can read their own role row:
+
+```sql
+alter table public.app_users enable row level security;
+
+create policy if not exists "Users can read their own profile"
+  on public.app_users
+  for select
+  using (auth.uid() = id);
+```
+
+4. Copy [.env.example](.env.example) to .env and fill in your values:
 
 ```env
-NEXT_PUBLIC_SUPABASE_URL=https://your-project-ref.supabase.co
-NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY=your-publishable-key
+VITE_SUPABASE_URL=https://your-project-ref.supabase.co
+VITE_SUPABASE_ANON_KEY=your-publishable-key
 ```
 
-4. Restart the Vite dev server.
+5. Restart the Vite dev server.
