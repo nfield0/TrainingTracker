@@ -90,13 +90,22 @@ export default function QuizPlayer({ site, person, comp, onClose, onSave }) {
   };
 
   const submit = () => {
-    const correct = questions.filter((qq) => answers[qq.id] === qq.answer).length;
-    const score = Math.round((correct / total) * 100);
-    const isoDate = new Date().toISOString().slice(0, 10);
-    const patch = { date: isoDate, score, exited: !!lostFocus, reviewed: false };
-    onSave(patch);
-    onClose();
-  };
+  const detailedAnswers = questions.map((qq) => ({
+    questionId: qq.id,
+    text: qq.text,
+    image: qq.image || "",
+    options: qq.options,
+    correctIndex: qq.answer,
+    selected: answers[qq.id] !== undefined ? answers[qq.id] : null,
+    correct: answers[qq.id] === qq.answer,
+  }));
+  const correct = detailedAnswers.filter((a) => a.correct).length;
+  const score = Math.round((correct / total) * 100);
+  const isoDate = new Date().toISOString().slice(0, 10);
+  const patch = { date: isoDate, score, exited: !!lostFocus, reviewed: false, answers: detailedAnswers };
+  onSave(patch);
+  onClose();
+};
 
   const exitEarly = () => {
     const isoDate = new Date().toISOString().slice(0, 10);

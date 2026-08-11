@@ -320,6 +320,8 @@ function isPersonVisibleToUser(person, state, authUser) {
 }
 
 function canTakeQuiz(rec) {
+  return true;
+  //above line removed to toggle Retaking Quizzes after testing
   if (!rec || typeof rec !== "object") return true;
   if (rec.reviewed) return false;
   const hasAnswer = rec.date || (rec.score !== null && rec.score !== undefined && rec.score !== "");
@@ -1038,7 +1040,16 @@ function SitesView({ state, stats, threshold, selectedSite, setSelectedSite, upd
   const [quizPending, setQuizPending] = useState(null); // {siteId, personId, comp}
   const [quizSession, setQuizSession] = useState(null); // {siteId, personId, comp}
   const [addComp, setAddComp] = useState(false);
+  const [historyEdit, setHistoryEdit] = useState(null); // {siteId, personId, comp}
 
+  {historyEdit && (
+  <HistoryModal
+    state={state}
+    edit={historyEdit}
+    threshold={threshold}
+    onClose={() => setHistoryEdit(null)}
+  />
+)}
   const visiblePeople = useMemo(() => {
     if (!state?.people) return [];
     if (isAdmin) return state.people;
@@ -1355,24 +1366,43 @@ function SitesView({ state, stats, threshold, selectedSite, setSelectedSite, upd
         />
       )}
 
-      {cellEdit && (
-        <CellEditModal
-          state={state}
-          edit={cellEdit}
-          threshold={threshold}
-          onClose={() => setCellEdit(null)}
-          onSave={(patch) => {
-            setRecord(cellEdit.siteId, cellEdit.personId, cellEdit.comp.id, patch);
-            setCellEdit(null);
-          }}
-          onClear={() => {
-            update((d) => {
-              delete d.records[key(cellEdit.siteId, cellEdit.personId, cellEdit.comp.id)];
-            });
-            setCellEdit(null);
-          }}
-        />
-      )}
+      {cellEdit && (() => {
+  const cellRec = state.records[key(cellEdit.siteId, cellEdit.personId, cellEdit.comp.id)];
+  const hasAnswers = Array.isArray(cellRec?.answers) && cellRec.answers.length > 0;
+
+  return hasAnswers ? (
+    <QuizReviewModal
+  state={state}
+  edit={cellEdit}
+  threshold={threshold}
+  onClose={() => setCellEdit(null)}
+  onSave={(patch) => {
+    setRecord(cellEdit.siteId, cellEdit.personId, cellEdit.comp.id, patch);
+    setCellEdit(null);
+  }}
+  onViewHistory={() => setHistoryEdit(cellEdit)}
+
+    />
+  ) : (
+    <CellEditModal
+      state={state}
+      edit={cellEdit}
+      threshold={threshold}
+      onClose={() => setCellEdit(null)}
+      onSave={(patch) => {
+        setRecord(cellEdit.siteId, cellEdit.personId, cellEdit.comp.id, patch);
+        setCellEdit(null);
+      }}
+      onClear={() => {
+        update((d) => {
+          delete d.records[key(cellEdit.siteId, cellEdit.personId, cellEdit.comp.id)];
+        });
+        setCellEdit(null);
+      }}
+      onViewHistory={() => setHistoryEdit(cellEdit)}
+    />
+  );
+})()}
       {quizPending && (
         <Modal title="Start quiz" onClose={() => setQuizPending(null)} wide>
           <div className="space-y-4">
@@ -1527,6 +1557,202 @@ function AddComponentModal({ site, library, onClose, onAdd }) {
   );
 }
 
+function QuizReviewModal({ state, edit, threshold, onClose, onSave, onViewHistory }) {
+  const rec = state.records[key(edit.siteId, edit.personId, edit.comp.id)] || {};
+  const site = state.sites.find((s) => s.id === edit.siteId);
+  const person = state.people.find((p) => p.id === edit.personId);
+  const passThreshold = edit.comp.passThreshold ?? threshold;
+  const answers = rec.answers || [];
+  const total = answers.length;
+
+  const [overrides, setOverrides] = useState(() => {
+    const o = {};
+    answers.forEach((a, i) => {
+      o[i] = typeof a.overrideCorrect === "boolean" ? a.overrideCorrect : null;
+    });
+    return o;
+  });
+  const [reviewed, setReviewed] = useState(Boolean(rec.reviewed));
+
+  const correctCount = answers.reduce((sum, a, i) => {
+    const effective = overrides[i] === null || overrides[i] === undefined ? a.correct : overrides[i];
+    return sum + (effective ? 1 : 0);
+  }, 0);
+  const computedScore = total ? Math.round((correctCount / total) * 100) : rec.score;
+  const passing = computedScore !== null && computedScore !== undefined && Number(computedScore) >= passThreshold;
+
+  const setOverride = (i, value) => setOverrides((prev) => ({ ...prev, [i]: value }));
+  const clearOverride = (i) => setOverrides((prev) => ({ ...prev, [i]: null }));
+
+  const handleSave = () => {
+    const updatedAnswers = answers.map((a, i) => ({
+      ...a,
+      overrideCorrect: overrides[i] === null || overrides[i] === undefined ? undefined : overrides[i],
+    }));
+    onSave({ score: computedScore, reviewed, answers: updatedAnswers });
+  };
+
+  return (
+    <Modal title={`Review · ${person.name} — ${edit.comp.name}`} onClose={onClose} wide>
+      <div className="mb-4 flex items-center justify-between rounded-lg border border-slate-200 px-3 py-2">
+        <div className="text-sm text-slate-600 flex items-center gap-1.5">
+          <Swatch color={site.color} /> {site.name} · attempted {fmtDate(rec.date)}
+        </div>
+        <span className={`text-xs font-semibold px-2 py-1 rounded ${passing ? "bg-emerald-100 text-emerald-700" : "bg-rose-100 text-rose-700"}`}>
+          {computedScore}% {passing ? "Pass" : "Below"} (need ≥{passThreshold}%)
+        </span>
+      </div>
+
+      {total === 0 ? (
+        <p className="text-sm text-slate-400">
+          No per-question data was recorded for this attempt (legacy or manually entered score). Use "Edit score" instead.
+        </p>
+      ) : (
+        <div className="space-y-3 max-h-[55vh] overflow-y-auto pr-1">
+          {answers.map((a, i) => {
+            const effective = overrides[i] === null || overrides[i] === undefined ? a.correct : overrides[i];
+            const isOverridden = overrides[i] !== null && overrides[i] !== undefined && overrides[i] !== a.correct;
+            return (
+              <div key={i} className={`rounded-lg border px-3 py-3 ${effective ? "border-emerald-200 bg-emerald-50/40" : "border-rose-200 bg-rose-50/40"}`}>
+                <div className="flex items-start justify-between gap-3">
+                  <div className="text-sm font-medium text-slate-800">{i + 1}. {a.text}</div>
+                  <span className={`shrink-0 text-xs font-semibold px-2 py-0.5 rounded ${effective ? "bg-emerald-100 text-emerald-700" : "bg-rose-100 text-rose-700"}`}>
+                    {effective ? "Correct" : "Incorrect"}{isOverridden ? " (overridden)" : ""}
+                  </span>
+                </div>
+                {a.image && <img src={a.image} alt="" className="mt-2 max-w-xs rounded-lg border border-slate-200" />}
+                <div className="mt-2 space-y-1">
+                  {a.options.map((opt, oi) => (
+                    <div
+                      key={oi}
+                      className={`text-xs rounded px-2 py-1 border ${
+                        oi === a.correctIndex
+                          ? "border-emerald-300 bg-emerald-50 text-emerald-800"
+                          : oi === a.selected
+                          ? "border-rose-300 bg-rose-50 text-rose-800"
+                          : "border-slate-100 text-slate-500"
+                      }`}
+                    >
+                      {opt}
+                      {oi === a.correctIndex && <span className="ml-1 font-medium">(correct answer)</span>}
+                      {oi === a.selected && <span className="ml-1 font-medium">(their answer)</span>}
+                    </div>
+                  ))}
+                  {a.selected === null && <div className="text-xs text-slate-400 italic">No answer selected</div>}
+                </div>
+                <div className="mt-2 flex gap-2">
+                  <button
+                    className={`text-xs rounded px-2 py-1 border ${overrides[i] === true ? "bg-emerald-600 text-white border-emerald-600" : "border-slate-200 text-slate-600 hover:bg-slate-50"}`}
+                    onClick={() => setOverride(i, true)}
+                  >
+                    Mark correct
+                  </button>
+                  <button
+                    className={`text-xs rounded px-2 py-1 border ${overrides[i] === false ? "bg-rose-600 text-white border-rose-600" : "border-slate-200 text-slate-600 hover:bg-slate-50"}`}
+                    onClick={() => setOverride(i, false)}
+                  >
+                    Mark incorrect
+                  </button>
+                  {overrides[i] !== null && overrides[i] !== undefined && (
+                    <button className="text-xs text-slate-400 hover:text-slate-600" onClick={() => clearOverride(i)}>
+                      Reset to auto
+                    </button>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      <div className="mt-4 flex items-center justify-between border-t border-slate-100 pt-4">
+  <div className="flex items-center gap-3">
+    <label className="flex items-center gap-2 text-sm text-slate-600">
+      <input type="checkbox" checked={reviewed} onChange={(e) => setReviewed(e.target.checked)} />
+      Mark as reviewed
+    </label>
+    <button className={btnGhost} onClick={onViewHistory}>History</button>
+  </div>
+  <div className="flex gap-2">
+    <button className={btnGhost} onClick={onClose}>Cancel</button>
+    <button className={btnPrimary} onClick={handleSave}>Save review</button>
+  </div>
+</div>
+    </Modal>
+  );
+}
+
+function HistoryModal({ state, edit, threshold, onClose }) {
+  const rec = state.records[key(edit.siteId, edit.personId, edit.comp.id)] || {};
+  const person = state.people.find((p) => p.id === edit.personId);
+  const passThreshold = edit.comp.passThreshold ?? threshold;
+  const scored = edit.comp.scored;
+
+  // Full history plus the current live record as the most recent entry
+  const entries = [
+    ...(Array.isArray(rec.history) ? rec.history : []),
+  ].filter(recHasData);
+
+  const sorted = [...entries].sort((a, b) => {
+    const at = a.at || a.date || "";
+    const bt = b.at || b.date || "";
+    return bt.localeCompare(at); // most recent first
+  });
+
+  return (
+    <Modal title={`History · ${person.name} — ${edit.comp.name}`} onClose={onClose}>
+      {sorted.length === 0 ? (
+        <p className="text-sm text-slate-400">No past attempts recorded yet.</p>
+      ) : (
+        <ul className="space-y-2 max-h-96 overflow-y-auto pr-1">
+          {sorted.map((h, i) => {
+            const isLatest = i === 0;
+            const passing = scored && h.score !== null && h.score !== undefined && h.score !== "" && Number(h.score) >= passThreshold;
+            return (
+              <li
+                key={i}
+                className={`flex items-center justify-between rounded-lg border px-3 py-2 text-sm ${
+                  isLatest ? "border-slate-300 bg-slate-50" : "border-slate-100"
+                }`}
+              >
+                <div>
+                  <div className="font-medium text-slate-700">
+                    {h.date ? fmtDate(h.date) : "—"}
+                    {isLatest && <span className="ml-2 text-xs text-slate-400 font-normal">(current)</span>}
+                  </div>
+                  {h.at && (
+                    <div className="text-xs text-slate-400">
+                      Recorded {new Date(h.at).toLocaleString()}
+                    </div>
+                  )}
+                </div>
+                {scored ? (
+                  h.score !== null && h.score !== undefined && h.score !== "" ? (
+                    <span
+                      className={`text-xs font-semibold px-2 py-1 rounded ${
+                        passing ? "bg-emerald-100 text-emerald-700" : "bg-rose-100 text-rose-700"
+                      }`}
+                    >
+                      {h.score}% {passing ? "Pass" : "Below"}
+                    </span>
+                  ) : (
+                    <span className="text-xs text-slate-400">No score</span>
+                  )
+                ) : (
+                  <span className="text-xs text-slate-400">Signed off</span>
+                )}
+              </li>
+            );
+          })}
+        </ul>
+      )}
+      <div className="mt-4 flex justify-end">
+        <button className={btnGhost} onClick={onClose}>Close</button>
+      </div>
+    </Modal>
+  );
+}
+
 function CellEditModal({ state, edit, threshold, onClose, onSave, onClear }) {
   const rec = state.records[key(edit.siteId, edit.personId, edit.comp.id)] || {};
   const site = state.sites.find((s) => s.id === edit.siteId);
@@ -1599,23 +1825,22 @@ function CellEditModal({ state, edit, threshold, onClose, onSave, onClear }) {
           </label>
         </div>
         <div className="flex items-center justify-between pt-1">
-          <button className={btnDanger} onClick={onClear}>
-            Clear
-          </button>
-          <div className="flex gap-2">
-            <button className={btnGhost} onClick={onClose}>
-              Cancel
-            </button>
-            <button
-              className={btnPrimary}
-              onClick={() =>
-                onSave({ date, score: scored ? (score === "" ? null : Number(score)) : null, reviewed })
-              }
-            >
-              Save
-            </button>
-          </div>
-        </div>
+  <div className="flex gap-2">
+    <button className={btnDanger} onClick={onClear}>Clear</button>
+    <button className={btnGhost} onClick={onViewHistory}>History</button>
+  </div>
+  <div className="flex gap-2">
+    <button className={btnGhost} onClick={onClose}>Cancel</button>
+    <button
+      className={btnPrimary}
+      onClick={() =>
+        onSave({ date, score: scored ? (score === "" ? null : Number(score)) : null, reviewed })
+      }
+    >
+      Save
+    </button>
+  </div>
+</div>
       </div>
     </Modal>
   );
