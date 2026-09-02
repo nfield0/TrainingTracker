@@ -1040,6 +1040,7 @@ function SitesView({ state, stats, threshold, selectedSite, setSelectedSite, upd
   const [quizPending, setQuizPending] = useState(null); // {siteId, personId, comp}
   const [quizSession, setQuizSession] = useState(null); // {siteId, personId, comp}
   const [addComp, setAddComp] = useState(false);
+  const [personModal, setPersonModal] = useState(null); // {mode:'add'}
   const [historyEdit, setHistoryEdit] = useState(null); // {siteId, personId, comp}
 
   {historyEdit && (
@@ -1160,12 +1161,20 @@ function SitesView({ state, stats, threshold, selectedSite, setSelectedSite, upd
                 )}
               </div>
               {isAdmin && (
-                <button
-                  className="rounded-lg px-3 py-1.5 text-sm font-medium bg-white/80 text-slate-800 hover:bg-white"
-                  onClick={() => setSiteModal({ mode: "edit", site })}
-                >
-                  Edit
-                </button>
+                <div className="flex items-center gap-2">
+                  <button
+                    className="rounded-lg border border-white/70 bg-white/90 px-3 py-1.5 text-sm font-medium text-slate-800 hover:bg-white"
+                    onClick={() => setPersonModal({ mode: "add" })}
+                  >
+                    + Add person
+                  </button>
+                  <button
+                    className="rounded-lg px-3 py-1.5 text-sm font-medium bg-white/80 text-slate-800 hover:bg-white"
+                    onClick={() => setSiteModal({ mode: "edit", site })}
+                  >
+                    Edit
+                  </button>
+                </div>
               )}
             </div>
 
@@ -1302,6 +1311,19 @@ function SitesView({ state, stats, threshold, selectedSite, setSelectedSite, upd
           </>
         )}
       </section>
+
+      {personModal && (
+        <PersonModal
+          mode={personModal.mode}
+          person={personModal.person}
+          onClose={() => setPersonModal(null)}
+          onSave={(data) => {
+            update((d) => d.people.push({ id: uid(), name: data.name || "New person", trainer: data.trainer }));
+            setPersonModal(null);
+          }}
+          onDelete={null}
+        />
+      )}
 
       {siteModal && (
         <SiteModal
