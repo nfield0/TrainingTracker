@@ -1775,7 +1775,7 @@ function HistoryModal({ state, edit, threshold, onClose }) {
   );
 }
 
-function CellEditModal({ state, edit, threshold, onClose, onSave, onClear }) {
+function CellEditModal({ state, edit, threshold, onClose, onSave, onClear, onViewHistory }) {
   const rec = state.records[key(edit.siteId, edit.personId, edit.comp.id)] || {};
   const site = state.sites.find((s) => s.id === edit.siteId);
   const person = state.people.find((p) => p.id === edit.personId);
