@@ -5,6 +5,7 @@ import logoMoffett from "../images/logo-moffett.svg";
 import logoMoffettDark from "../images/logo-moffett-dark.svg";
 import QuizPlayer from "./components/QuizPlayer.jsx";
 import AuthForm from "./components/AuthForm.jsx";
+import { downloadQuizTemplate, readQuizSpreadsheet } from "./lib/quizSpreadsheet.js";
 
 /* ───────────────────────── Persistence ─────────────────────────
    Uses the artifact storage API when available, falls back to
@@ -320,12 +321,12 @@ function isPersonVisibleToUser(person, state, authUser) {
 }
 
 function canTakeQuiz(rec) {
-  return true;
-  //above line removed to toggle Retaking Quizzes after testing
   if (!rec || typeof rec !== "object") return true;
-  if (rec.reviewed) return false;
-  const hasAnswer = rec.date || (rec.score !== null && rec.score !== undefined && rec.score !== "");
-  return !hasAnswer;
+  const hasPendingWrittenAnswer =
+    !rec.reviewed &&
+    Array.isArray(rec.answers) &&
+    rec.answers.some((answer) => answer.requiresReview || answer.type === "text");
+  return !hasPendingWrittenAnswer;
 }
 
 /* ───────────────────────── Status logic ───────────────────────── */
@@ -423,6 +424,8 @@ const input =
 /* ───────────────────────── Main App ───────────────────────── */
 export default function App() {
   const [state, setState] = useState(null);
+  const stateRef = useRef(state);
+  stateRef.current = state;
   const [view, setView] = useState("sites");
   const [selectedSite, setSelectedSite] = useState(null);
   const [saveStatus, setSaveStatus] = useState("idle"); // idle | saving | saved | local
@@ -467,9 +470,14 @@ export default function App() {
       return;
     }
     const normalizedEmail = sessionUser.email?.toLowerCase() || "";
-    const nextUser = { id: sessionUser.id, email: normalizedEmail, role: profileRole };
+    const savedAccount = stateRef.current?.users?.find((user) =>
+      (sessionUser.id && user.id === sessionUser.id) ||
+      user.email?.toLowerCase() === normalizedEmail
+    );
+    const resolvedRole = savedAccount?.role === "admin" ? "admin" : savedAccount ? "team" : profileRole;
+    const nextUser = { id: sessionUser.id, email: normalizedEmail, role: resolvedRole };
     setAuthUser(nextUser);
-    upsertLocalUser(normalizedEmail, profileRole, "", sessionUser.id);
+    upsertLocalUser(normalizedEmail, resolvedRole, "", sessionUser.id);
   }, [upsertLocalUser]);
 
   const signUpLocal = async (email, password, requestedRole = "team") => {
@@ -531,14 +539,19 @@ export default function App() {
 
   const createUserFromAdmin = useCallback(async (email, password, role = "team") => {
     if (!supabase) {
-      await signUpLocal(email, password);
+      const normalizedEmail = email.toLowerCase();
+      if (state?.users?.some((user) => user.email === normalizedEmail)) {
+        throw new Error("User already exists");
+      }
+      const hash = await hashPassword(password);
+      upsertLocalUser(normalizedEmail, role === "admin" ? "admin" : "team", hash, "");
       return;
     }
 
     await createAccount(email, password, role);
     const normalizedEmail = email.toLowerCase();
     upsertLocalUser(normalizedEmail, role === "admin" ? "admin" : "team", "", "");
-  }, [createAccount, upsertLocalUser]);
+  }, [createAccount, hashPassword, state, upsertLocalUser]);
 
   const signIn = useCallback(async (email, password) => {
     const normalizedEmail = email.toLowerCase();
@@ -680,7 +693,10 @@ export default function App() {
   }, [state]);
 
   const threshold = state?.settings?.passThreshold ?? 80;
-  const isAdmin = authUser?.role === "admin" || state?.users?.some((user) => user.email?.toLowerCase() === authUser?.email?.toLowerCase() && user.role === "admin") || (!state?.users?.length && Boolean(authUser));
+  const account = getUserAccount(state, authUser);
+  const isAdmin = account
+    ? account.role === "admin"
+    : authUser?.role === "admin" || (!state?.users?.length && Boolean(authUser));
   const visiblePeople = useMemo(() => {
     if (!state?.people) return [];
     if (isAdmin) return state.people;
@@ -934,6 +950,7 @@ export default function App() {
                     ["sites", "Sites"],
                     ["quizzes", "Quizzes"],
                     ["people", "People"],
+                    ["accounts", "Accounts"],
                     ["stages", "Stages"],
                     ["overview", "Overview"],
                   ]
@@ -1010,6 +1027,14 @@ export default function App() {
         )}
         {view === "people" && isAdmin && (
           <PeopleView state={state} stats={stats} update={update} />
+        )}
+        {view === "accounts" && isAdmin && (
+          <AccountsView
+            state={state}
+            update={update}
+            authUser={authUser}
+            createUser={createUserFromAdmin}
+          />
         )}
         {view === "stages" && isAdmin && (
           <StagesView state={state} update={update} />
@@ -1247,6 +1272,9 @@ function SitesView({ state, stats, threshold, selectedSite, setSelectedSite, upd
                           : state.records[key(site.id, p.id, c.id)] || {};
                         const st = cellStatus(c, rec, threshold);
                         const lastHistory = c.scored ? getLastRecordHistory(rec) : null;
+                        const needsManualReview = !rec.reviewed &&
+                          Array.isArray(rec.answers) &&
+                          rec.answers.some((answer) => answer.requiresReview || answer.type === "text");
                         return (
                           <td key={c.id} className="px-3 py-2 border-b border-slate-50">
                             {c.id === "retraining" ? (
@@ -1277,7 +1305,11 @@ function SitesView({ state, stats, threshold, selectedSite, setSelectedSite, upd
                                         )}
                                       </>
                                     ) : (
-                                      <span className="opacity-60">—</span>
+                                      needsManualReview && isAdmin ? (
+                                        <span className="font-medium text-amber-800">Review answers</span>
+                                      ) : (
+                                        <span className="opacity-60">—</span>
+                                      )
                                     )
                                   ) : rec && rec.date ? (
                                     <span className="font-medium tabular-nums">{fmtDate(rec.date)}</span>
@@ -1596,11 +1628,15 @@ function QuizReviewModal({ state, edit, threshold, onClose, onSave, onViewHistor
   });
   const [reviewed, setReviewed] = useState(Boolean(rec.reviewed));
 
+  const requiresReview = answers.some((answer) => answer.requiresReview || answer.type === "text");
+  const reviewComplete = answers.every((answer, index) =>
+    !(answer.requiresReview || answer.type === "text") || typeof overrides[index] === "boolean"
+  );
   const correctCount = answers.reduce((sum, a, i) => {
-    const effective = overrides[i] === null || overrides[i] === undefined ? a.correct : overrides[i];
+    const effective = overrides[i] === null || overrides[i] === undefined ? a.correct === true : overrides[i];
     return sum + (effective ? 1 : 0);
   }, 0);
-  const computedScore = total ? Math.round((correctCount / total) * 100) : rec.score;
+  const computedScore = total && reviewComplete ? Math.round((correctCount / total) * 100) : (requiresReview ? null : rec.score);
   const passing = computedScore !== null && computedScore !== undefined && Number(computedScore) >= passThreshold;
 
   const setOverride = (i, value) => setOverrides((prev) => ({ ...prev, [i]: value }));
@@ -1611,7 +1647,7 @@ function QuizReviewModal({ state, edit, threshold, onClose, onSave, onViewHistor
       ...a,
       overrideCorrect: overrides[i] === null || overrides[i] === undefined ? undefined : overrides[i],
     }));
-    onSave({ score: computedScore, reviewed, answers: updatedAnswers });
+    onSave({ score: computedScore, reviewed: reviewed && reviewComplete, answers: updatedAnswers });
   };
 
   return (
@@ -1620,9 +1656,15 @@ function QuizReviewModal({ state, edit, threshold, onClose, onSave, onViewHistor
         <div className="text-sm text-slate-600 flex items-center gap-1.5">
           <Swatch color={site.color} /> {site.name} · attempted {fmtDate(rec.date)}
         </div>
-        <span className={`text-xs font-semibold px-2 py-1 rounded ${passing ? "bg-emerald-100 text-emerald-700" : "bg-rose-100 text-rose-700"}`}>
-          {computedScore}% {passing ? "Pass" : "Below"} (need ≥{passThreshold}%)
-        </span>
+        {computedScore === null || computedScore === undefined ? (
+          <span className="rounded bg-amber-100 px-2 py-1 text-xs font-semibold text-amber-800">
+            Awaiting manual grading
+          </span>
+        ) : (
+          <span className={`text-xs font-semibold px-2 py-1 rounded ${passing ? "bg-emerald-100 text-emerald-700" : "bg-rose-100 text-rose-700"}`}>
+            {computedScore}% {passing ? "Pass" : "Below"} (need ≥{passThreshold}%)
+          </span>
+        )}
       </div>
 
       {total === 0 ? (
@@ -1634,34 +1676,65 @@ function QuizReviewModal({ state, edit, threshold, onClose, onSave, onViewHistor
           {answers.map((a, i) => {
             const effective = overrides[i] === null || overrides[i] === undefined ? a.correct : overrides[i];
             const isOverridden = overrides[i] !== null && overrides[i] !== undefined && overrides[i] !== a.correct;
+            const statusStyle = effective === true
+              ? "border-emerald-200 bg-emerald-50/40"
+              : effective === false
+                ? "border-rose-200 bg-rose-50/40"
+                : "border-amber-200 bg-amber-50/40";
             return (
-              <div key={i} className={`rounded-lg border px-3 py-3 ${effective ? "border-emerald-200 bg-emerald-50/40" : "border-rose-200 bg-rose-50/40"}`}>
+              <div key={i} className={`rounded-lg border px-3 py-3 ${statusStyle}`}>
                 <div className="flex items-start justify-between gap-3">
                   <div className="text-sm font-medium text-slate-800">{i + 1}. {a.text}</div>
-                  <span className={`shrink-0 text-xs font-semibold px-2 py-0.5 rounded ${effective ? "bg-emerald-100 text-emerald-700" : "bg-rose-100 text-rose-700"}`}>
-                    {effective ? "Correct" : "Incorrect"}{isOverridden ? " (overridden)" : ""}
+                  <span className={`shrink-0 text-xs font-semibold px-2 py-0.5 rounded ${
+                    effective === true ? "bg-emerald-100 text-emerald-700" : effective === false ? "bg-rose-100 text-rose-700" : "bg-amber-100 text-amber-800"
+                  }`}>
+                    {effective === true ? "Correct" : effective === false ? "Incorrect" : "Needs grading"}{isOverridden ? " (overridden)" : ""}
                   </span>
                 </div>
                 {a.image && <img src={a.image} alt="" className="mt-2 max-w-xs rounded-lg border border-slate-200" />}
-                <div className="mt-2 space-y-1">
-                  {a.options.map((opt, oi) => (
-                    <div
-                      key={oi}
-                      className={`text-xs rounded px-2 py-1 border ${
-                        oi === a.correctIndex
-                          ? "border-emerald-300 bg-emerald-50 text-emerald-800"
-                          : oi === a.selected
-                          ? "border-rose-300 bg-rose-50 text-rose-800"
-                          : "border-slate-100 text-slate-500"
-                      }`}
-                    >
-                      {opt}
-                      {oi === a.correctIndex && <span className="ml-1 font-medium">(correct answer)</span>}
-                      {oi === a.selected && <span className="ml-1 font-medium">(their answer)</span>}
+                {a.type === "text" ? (
+                  <div className="mt-2 space-y-2">
+                    <div className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm whitespace-pre-wrap">
+                      {a.response || <span className="italic text-slate-400">No answer provided</span>}
                     </div>
-                  ))}
-                  {a.selected === null && <div className="text-xs text-slate-400 italic">No answer selected</div>}
-                </div>
+                    {a.answerReference && (
+                      <div className="rounded-lg bg-white/70 px-3 py-2 text-xs text-slate-600">
+                        <span className="font-semibold">Reference / guidance: </span>{a.answerReference}
+                      </div>
+                    )}
+                    <p className="text-xs text-slate-500">Review the response and mark it correct or incorrect to include it in the score.</p>
+                  </div>
+                ) : (
+                  <div className="mt-2 space-y-1">
+                    {(a.options || []).map((option, optionIndex) => {
+                      const selected = a.type === "checkboxes"
+                        ? (a.selected || []).includes(optionIndex)
+                        : optionIndex === a.selected;
+                      const correct = a.type === "checkboxes"
+                        ? (a.correctIndices || []).includes(optionIndex)
+                        : optionIndex === a.correctIndex;
+                      return (
+                        <div
+                          key={optionIndex}
+                          className={`text-xs rounded px-2 py-1 border ${
+                            correct
+                              ? "border-emerald-300 bg-emerald-50 text-emerald-800"
+                              : selected
+                                ? "border-rose-300 bg-rose-50 text-rose-800"
+                                : "border-slate-100 text-slate-500"
+                          }`}
+                        >
+                          {option}
+                          {correct && <span className="ml-1 font-medium">(correct answer)</span>}
+                          {selected && <span className="ml-1 font-medium">(selected)</span>}
+                        </div>
+                      );
+                    })}
+                    {((a.type === "checkboxes" && !(a.selected || []).length) || (a.type !== "checkboxes" && a.selected === null)) && (
+                      <div className="text-xs italic text-slate-400">No answer selected</div>
+                    )}
+                  </div>
+                )}
                 <div className="mt-2 flex gap-2">
                   <button
                     className={`text-xs rounded px-2 py-1 border ${overrides[i] === true ? "bg-emerald-600 text-white border-emerald-600" : "border-slate-200 text-slate-600 hover:bg-slate-50"}`}
@@ -1690,9 +1763,17 @@ function QuizReviewModal({ state, edit, threshold, onClose, onSave, onViewHistor
       <div className="mt-4 flex items-center justify-between border-t border-slate-100 pt-4">
   <div className="flex items-center gap-3">
     <label className="flex items-center gap-2 text-sm text-slate-600">
-      <input type="checkbox" checked={reviewed} onChange={(e) => setReviewed(e.target.checked)} />
+      <input
+        type="checkbox"
+        checked={reviewed}
+        disabled={!reviewComplete}
+        onChange={(e) => setReviewed(e.target.checked)}
+      />
       Mark as reviewed
     </label>
+    {requiresReview && !reviewComplete && (
+      <span className="text-xs text-amber-700">Grade every written answer to calculate the final score.</span>
+    )}
     <button className={btnGhost} onClick={onViewHistory}>History</button>
   </div>
   <div className="flex gap-2">
@@ -1871,8 +1952,6 @@ function CellEditModal({ state, edit, threshold, onClose, onSave, onClear, onVie
 /* ───────────────────────── People View ───────────────────────── */
 function PeopleView({ state, stats, update, isAdmin }) {
   const [modal, setModal] = useState(null); // {mode, person}
-  const [userModal, setUserModal] = useState(false);
-  const [assignModal, setAssignModal] = useState(null); // {user}
   const [personAssignModal, setPersonAssignModal] = useState(null); // {person}
   return (
     <div className="bg-white rounded-xl border border-slate-200">
@@ -1883,60 +1962,12 @@ function PeopleView({ state, stats, update, isAdmin }) {
         </div>
         <div className="flex items-center gap-2">
           {isAdmin && (
-            <>
-              <button className="rounded-lg border border-slate-200 px-3 py-1.5 text-sm font-medium text-slate-700 hover:bg-slate-50" onClick={() => setUserModal(true)}>
-                + Create user
-              </button>
-              <button className={btnPrimary} onClick={() => setModal({ mode: "add" })}>
-                + Add person
-              </button>
-            </>
+            <button className={btnPrimary} onClick={() => setModal({ mode: "add" })}>
+              + Add person
+            </button>
           )}
         </div>
       </div>
-      {isAdmin && (
-        <div className="px-5 py-3 border-b border-slate-100">
-          <div className="mb-2 flex items-center justify-between">
-            <h3 className="font-medium text-slate-700">User accounts</h3>
-            <span className="text-xs text-slate-400">Supabase-backed access control</span>
-          </div>
-          {(!state.users || state.users.length === 0) ? (
-            <div className="rounded-lg border border-dashed border-slate-200 bg-slate-50 px-3 py-2 text-sm text-slate-400">No users yet. The first created account becomes an admin.</div>
-          ) : (
-            <div className="space-y-2">
-              {state.users.map((u) => (
-                <div key={u.email} className="flex items-center justify-between gap-4 rounded-lg border border-slate-100 px-3 py-2">
-                  <div className="text-sm">
-                    <div className="font-medium text-slate-700">{u.email}</div>
-                    <div className="text-xs uppercase tracking-wide text-slate-500">{u.role}</div>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    {u.role !== "admin" ? (
-                      <button className={`${btnGhost} text-xs`} onClick={() => update(d => { const t = d.users.find(x=>x.email===u.email); if (t) t.role = 'admin'; })}>
-                        Promote to admin
-                      </button>
-                    ) : (
-                      <button className={`${btnGhost} text-xs`} onClick={() => update(d => {
-                        const admins = d.users.filter(x=>x.role==='admin');
-                        if (admins.length <= 1) return;
-                        const t = d.users.find(x=>x.email===u.email); if (t) t.role = 'team';
-                      })}>
-                        Demote
-                      </button>
-                    )}
-                    <button className={`${btnGhost} text-xs`} onClick={() => setAssignModal({ user: u })}>
-                      Assign people
-                    </button>
-                    <button className={`${btnDanger} text-xs`} onClick={() => update(d => { d.users = d.users.filter(x=>x.email!==u.email); })}>
-                      Delete
-                    </button>
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-      )}
       <div className="overflow-x-auto">
         <table className="w-full text-sm">
           <thead>
@@ -2036,35 +2067,6 @@ function PeopleView({ state, stats, update, isAdmin }) {
         />
       )}
 
-      {userModal && (
-        <CreateUserModal
-          onClose={() => setUserModal(false)}
-          onCreate={async ({ email, password, role }) => {
-            try {
-              await createUserFromAdmin(email, password, role);
-              setUserModal(false);
-            } catch (e) {
-              console.error(e);
-            }
-          }}
-        />
-      )}
-
-      {assignModal && (
-        <AssignPeopleModal
-          user={assignModal.user}
-          people={state.people}
-          onClose={() => setAssignModal(null)}
-          onSave={(personIds) => {
-            update((d) => {
-              const target = d.users.find((u) => u.email === assignModal.user.email);
-              if (target) target.personIds = personIds;
-            });
-            setAssignModal(null);
-          }}
-        />
-      )}
-
       {personAssignModal && (
         <AssignPersonToUserModal
           person={personAssignModal.person}
@@ -2091,6 +2093,233 @@ function PeopleView({ state, stats, update, isAdmin }) {
   );
 }
 
+function AccountsView({ state, update, authUser, createUser }) {
+  const [query, setQuery] = useState("");
+  const [userModal, setUserModal] = useState(false);
+  const [editingUser, setEditingUser] = useState(null);
+  const [createError, setCreateError] = useState("");
+  const users = state.users || [];
+  const adminCount = users.filter((user) => user.role === "admin").length;
+  const filteredUsers = users.filter((user) => user.email.toLowerCase().includes(query.toLowerCase()));
+
+  return (
+    <div className="overflow-hidden rounded-xl border border-slate-200 bg-white">
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 px-5 py-4">
+        <div>
+          <h2 className="font-semibold text-slate-800">Account manager</h2>
+          <p className="text-xs text-slate-500">Review account roles and the people each team account can access.</p>
+        </div>
+        <button className={btnPrimary} onClick={() => { setCreateError(""); setUserModal(true); }}>
+          + Create account
+        </button>
+      </div>
+
+      <div className="grid gap-3 border-b border-slate-100 bg-slate-50 px-5 py-3 sm:grid-cols-3">
+        <div className="rounded-lg border border-slate-200 bg-white px-3 py-2">
+          <div className="text-xs text-slate-500">Accounts</div>
+          <div className="text-lg font-semibold tabular-nums">{users.length}</div>
+        </div>
+        <div className="rounded-lg border border-slate-200 bg-white px-3 py-2">
+          <div className="text-xs text-slate-500">Administrators</div>
+          <div className="text-lg font-semibold tabular-nums">{adminCount}</div>
+        </div>
+        <div className="rounded-lg border border-slate-200 bg-white px-3 py-2">
+          <div className="text-xs text-slate-500">Team accounts with assigned people</div>
+          <div className="text-lg font-semibold tabular-nums">
+            {users.filter((user) => user.role !== "admin" && user.personIds?.length).length}
+          </div>
+        </div>
+      </div>
+
+      <div className="border-b border-slate-100 px-5 py-3">
+        <label className="sr-only" htmlFor="account-search">Search accounts</label>
+        <input
+          id="account-search"
+          className={`${input} max-w-md`}
+          placeholder="Search by email"
+          value={query}
+          onChange={(event) => setQuery(event.target.value)}
+        />
+      </div>
+
+      {users.length === 0 ? (
+        <div className="px-5 py-10 text-center text-sm text-slate-500">
+          No accounts yet. Create the first account to get started.
+        </div>
+      ) : filteredUsers.length === 0 ? (
+        <div className="px-5 py-10 text-center text-sm text-slate-500">No accounts match that search.</div>
+      ) : (
+        <div className="divide-y divide-slate-100">
+          {filteredUsers.map((user) => {
+            const assignedPeople = (user.personIds || [])
+              .map((personId) => state.people.find((person) => person.id === personId)?.name)
+              .filter(Boolean);
+            const isCurrentUser = user.email.toLowerCase() === authUser?.email?.toLowerCase();
+            const isLastAdmin = user.role === "admin" && adminCount <= 1;
+
+            return (
+              <div key={user.email} className="flex flex-col gap-3 px-5 py-4 lg:flex-row lg:items-center lg:justify-between">
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-medium text-slate-800">{user.email}</span>
+                    <span className={`rounded-full px-2 py-0.5 text-xs font-medium uppercase ${
+                      user.role === "admin" ? "bg-emerald-100 text-emerald-800" : "bg-sky-100 text-sky-800"
+                    }`}>
+                      {user.role}
+                    </span>
+                    {isCurrentUser && <span className="text-xs text-slate-400">You</span>}
+                  </div>
+                  <div className="mt-1 text-sm text-slate-500">
+                    {user.role === "admin"
+                      ? "Administrator access"
+                      : assignedPeople.length
+                        ? `${assignedPeople.length} assigned: ${assignedPeople.join(", ")}`
+                        : "No people assigned"}
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button className={`${btnGhost} text-xs`} onClick={() => setEditingUser(user)}>
+                    Edit account
+                  </button>
+                  <button
+                    className={`${btnDanger} text-xs`}
+                    disabled={isCurrentUser || isLastAdmin}
+                    title={isCurrentUser ? "You cannot remove your own account" : isLastAdmin ? "At least one administrator is required" : "Remove this account's tracker access entry"}
+                    onClick={() => {
+                      if (!window.confirm(`Remove ${user.email} from tracker access? Their Supabase login itself is managed separately.`)) return;
+                      update((draft) => {
+                        draft.users = draft.users.filter((item) => item.email !== user.email);
+                      });
+                    }}
+                  >
+                    Remove access
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {userModal && (
+        <CreateUserModal
+          onClose={() => setUserModal(false)}
+          onCreate={async ({ email, password, role }) => {
+            try {
+              await createUser(email, password, role);
+              setUserModal(false);
+              setCreateError("");
+            } catch (error) {
+              setCreateError(error.message || String(error));
+            }
+          }}
+        />
+      )}
+
+      {editingUser && (
+        <EditAccountModal
+          user={editingUser}
+          people={state.people}
+          isCurrentUser={editingUser.email.toLowerCase() === authUser?.email?.toLowerCase()}
+          isLastAdmin={editingUser.role === "admin" && adminCount <= 1}
+          onClose={() => setEditingUser(null)}
+          onSave={({ role, personIds }) => {
+            update((draft) => {
+              const target = draft.users.find((user) => user.email === editingUser.email);
+              if (!target) return;
+              target.role = role;
+              draft.users.forEach((user) => {
+                if (user.email === editingUser.email) {
+                  user.personIds = personIds;
+                } else {
+                  user.personIds = (user.personIds || []).filter((personId) => !personIds.includes(personId));
+                }
+              });
+            });
+            setEditingUser(null);
+          }}
+        />
+      )}
+
+      {createError && (
+        <div className="fixed bottom-4 right-4 z-[60] max-w-md rounded-lg border border-rose-200 bg-white px-4 py-3 text-sm text-rose-700 shadow-lg" role="alert">
+          Account creation failed: {createError}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function EditAccountModal({ user, people, isCurrentUser, isLastAdmin, onClose, onSave }) {
+  const [role, setRole] = useState(user.role === "admin" ? "admin" : "team");
+  const [personIds, setPersonIds] = useState(Array.isArray(user.personIds) ? user.personIds : []);
+  const cannotDemote = role === "team" && user.role === "admin" && (isCurrentUser || isLastAdmin);
+
+  const togglePerson = (personId) => {
+    setPersonIds((selected) =>
+      selected.includes(personId)
+        ? selected.filter((id) => id !== personId)
+        : [...selected, personId]
+    );
+  };
+
+  return (
+    <Modal title={`Edit account · ${user.email}`} onClose={onClose}>
+      <div className="space-y-4">
+        <div>
+          <label className="mb-1 block text-xs font-medium text-slate-500" htmlFor="account-role">Role</label>
+          <select
+            id="account-role"
+            className={input}
+            value={role}
+            onChange={(event) => setRole(event.target.value)}
+            disabled={isCurrentUser}
+          >
+            <option value="team">Team</option>
+            <option value="admin">Admin</option>
+          </select>
+          {isCurrentUser && <p className="mt-1 text-xs text-slate-500">You cannot change your own role.</p>}
+          {!isCurrentUser && isLastAdmin && role === "team" && (
+            <p className="mt-1 text-xs text-rose-600">At least one administrator must remain.</p>
+          )}
+        </div>
+
+        {role === "team" && (
+          <fieldset>
+            <legend className="mb-2 text-xs font-medium text-slate-500">People this account can access</legend>
+            <div className="max-h-64 space-y-2 overflow-auto">
+              {people.length === 0 ? (
+                <p className="text-sm text-slate-500">No people are available to assign.</p>
+              ) : people.map((person) => (
+                <label key={person.id} className="flex items-center gap-2 rounded-lg border border-slate-200 px-3 py-2 text-sm text-slate-700">
+                  <input
+                    type="checkbox"
+                    checked={personIds.includes(person.id)}
+                    onChange={() => togglePerson(person.id)}
+                  />
+                  <span>{person.name}</span>
+                </label>
+              ))}
+            </div>
+            <p className="mt-2 text-xs text-slate-500">Each person can be assigned to only one team account.</p>
+          </fieldset>
+        )}
+
+        <div className="flex justify-end gap-2 border-t border-slate-100 pt-4">
+          <button className={btnGhost} onClick={onClose}>Cancel</button>
+          <button
+            className={btnPrimary}
+            disabled={cannotDemote}
+            onClick={() => onSave({ role, personIds: role === "team" ? personIds : user.personIds || [] })}
+          >
+            Save changes
+          </button>
+        </div>
+      </div>
+    </Modal>
+  );
+}
+
 function AssignPersonToUserModal({ person, users, onClose, onSave }) {
   const [selectedEmail, setSelectedEmail] = useState("");
   return (
@@ -2107,32 +2336,6 @@ function AssignPersonToUserModal({ person, users, onClose, onSave }) {
       <div className="mt-4 flex justify-end gap-2">
         <button className={btnGhost} onClick={onClose}>Cancel</button>
         <button className={btnPrimary} onClick={() => onSave(selectedEmail)} disabled={!selectedEmail}>Save</button>
-      </div>
-    </Modal>
-  );
-}
-
-function AssignPeopleModal({ user, people, onClose, onSave }) {
-  const [selected, setSelected] = useState(Array.isArray(user.personIds) ? user.personIds : []);
-  return (
-    <Modal title={`Assign people to ${user.email}`} onClose={onClose}>
-      <div className="space-y-3 max-h-80 overflow-auto">
-        {people.map((person) => (
-          <label key={person.id} className="flex items-center gap-2 rounded-lg border border-slate-200 px-3 py-2 text-sm text-slate-700">
-            <input
-              type="checkbox"
-              checked={selected.includes(person.id)}
-              onChange={() =>
-                setSelected((prev) => prev.includes(person.id) ? prev.filter((id) => id !== person.id) : [...prev, person.id])
-              }
-            />
-            <span>{person.name}</span>
-          </label>
-        ))}
-      </div>
-      <div className="mt-4 flex justify-end gap-2">
-        <button className={btnGhost} onClick={onClose}>Cancel</button>
-        <button className={btnPrimary} onClick={() => onSave(selected)}>Save</button>
       </div>
     </Modal>
   );
@@ -2211,6 +2414,7 @@ function QuizzesView({ state, update, isAdmin }) {
   const [editingThresholdId, setEditingThresholdId] = useState(null);
   const [editingQuizId, setEditingQuizId] = useState(null);
   const [bulkImport, setBulkImport] = useState(false);
+  const [templateImport, setTemplateImport] = useState(false);
   const { library, sites } = state;
   const editingThreshold = library.find((comp) => comp.id === editingThresholdId) || null;
   const editingQuiz = library.find((comp) => comp.id === editingQuizId) || null;
@@ -2270,6 +2474,9 @@ function QuizzesView({ state, update, isAdmin }) {
             <>
               <button className={btnPrimary} onClick={() => setAddType(true)}>
                 + New quiz
+              </button>
+              <button className="rounded-lg border px-3 py-1.5 text-sm font-medium hover:bg-slate-50" onClick={() => setTemplateImport(true)}>
+                Import Excel template
               </button>
               <button className="rounded-lg px-3 py-1.5 text-sm font-medium border" onClick={() => setBulkImport(true)}>
                 Bulk import
@@ -2477,7 +2684,112 @@ function QuizzesView({ state, update, isAdmin }) {
           }}
         />
       )}
+      {templateImport && (
+        <ImportQuizTemplateModal
+          onClose={() => setTemplateImport(false)}
+          onImport={({ name, questions }) => {
+            const comp = {
+              id: uid(),
+              name,
+              scored: true,
+              passThreshold: clampThreshold(80, state.settings?.passThreshold ?? 80),
+              timeLimit: 0,
+              questions,
+            };
+            update((draft) => draft.library.push(comp));
+            setTemplateImport(false);
+            setEditingQuizId(comp.id);
+          }}
+        />
+      )}
     </div>
+  );
+}
+
+function ImportQuizTemplateModal({ onClose, onImport }) {
+  const [name, setName] = useState("");
+  const [questions, setQuestions] = useState([]);
+  const [fileName, setFileName] = useState("");
+  const [error, setError] = useState("");
+  const [reading, setReading] = useState(false);
+
+  const handleFile = async (event) => {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file) return;
+
+    setReading(true);
+    setError("");
+    setQuestions([]);
+    try {
+      const importedQuestions = await readQuizSpreadsheet(file);
+      setQuestions(importedQuestions);
+      setFileName(file.name);
+      setName(file.name.replace(/\.(xlsx|csv)$/i, "").replace(/[-_]+/g, " ").trim());
+    } catch (importError) {
+      setError(importError.message || String(importError));
+    } finally {
+      setReading(false);
+    }
+  };
+
+  return (
+    <Modal title="Import quiz from Excel" onClose={onClose}>
+      <div className="space-y-4">
+        <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-sm text-slate-600">
+          <p className="font-medium text-slate-700">Spreadsheet columns</p>
+          <p className="mt-1">Question Type, Question, Option 1, Option 2, Option 3, Correct Answer(s), Answer Guidance.</p>
+          <p className="mt-2 text-xs">Use Single choice, Checkboxes, True/False, or Written answer. Enter True or False as the correct answer for true/false questions. For other choice questions, enter the exact correct option text; separate checkbox answers with semicolons. Written answers are graded by an admin.</p>
+          <button className="mt-3 text-xs font-medium text-slate-700 underline" onClick={downloadQuizTemplate}>
+            Download blank Excel-compatible CSV template
+          </button>
+        </div>
+
+        <div>
+          <label className="mb-1 block text-xs font-medium text-slate-500" htmlFor="quiz-spreadsheet">
+            Excel workbook (.xlsx) or CSV
+          </label>
+          <input
+            id="quiz-spreadsheet"
+            className={input}
+            type="file"
+            accept=".xlsx,.csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,text/csv"
+            onChange={handleFile}
+            disabled={reading}
+          />
+        </div>
+
+        {reading && <p className="text-sm text-slate-500">Reading spreadsheet…</p>}
+        {error && <p className="text-sm text-rose-600" role="alert">{error}</p>}
+        {questions.length > 0 && (
+          <>
+            <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-sm text-emerald-800">
+              Imported {questions.length} questions from {fileName}. You can add photos and make changes in the quiz editor next.
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-medium text-slate-500" htmlFor="imported-quiz-name">Quiz name</label>
+              <input
+                id="imported-quiz-name"
+                className={input}
+                value={name}
+                onChange={(event) => setName(event.target.value)}
+              />
+            </div>
+          </>
+        )}
+
+        <div className="flex justify-end gap-2 border-t border-slate-100 pt-4">
+          <button className={btnGhost} onClick={onClose}>Cancel</button>
+          <button
+            className={btnPrimary}
+            disabled={reading || questions.length === 0 || !name.trim()}
+            onClick={() => onImport({ name: name.trim(), questions })}
+          >
+            Import and edit quiz
+          </button>
+        </div>
+      </div>
+    </Modal>
   );
 }
 
@@ -2561,11 +2873,17 @@ function EditQuizModal({ quiz, onClose, onSave }) {
   }, [quiz]);
 
   const addQuestion = () => {
-    setQuestions((q) => [...q, { id: Date.now(), text: "", options: ["", ""], answer: 0, image: "" }]);
+    setQuestions((q) => [
+      ...q,
+      { id: Date.now(), type: "choice", text: "", options: ["", ""], answer: 0, correctIndices: [], image: "" },
+    ]);
   };
 
   const updateQuestion = (idx, patch) => setQuestions((q) => q.map((item, i) => (i === idx ? { ...item, ...patch } : item)));
   const removeQuestion = (idx) => setQuestions((q) => q.filter((_, i) => i !== idx));
+  const hasUnkeyedCheckboxQuestion = questions.some(
+    (question) => question.type === "checkboxes" && !(question.correctIndices || []).length
+  );
 
   const handleQuestionImage = (idx, file) => {
     if (!file || !file.type.startsWith("image/")) return;
@@ -2613,6 +2931,21 @@ function EditQuizModal({ quiz, onClose, onSave }) {
                     <label className="block text-xs text-slate-500">Question text</label>
                     <input className={input} value={q.text} onChange={(e) => updateQuestion(idx, { text: e.target.value })} />
                     <div className="mt-3">
+                      <label className="block text-xs text-slate-500 mb-1">Answer format</label>
+                      <select
+                        className={input}
+                        value={q.type || "choice"}
+                        onChange={(e) => updateQuestion(idx, e.target.value === "truefalse"
+                          ? { type: "truefalse", options: ["True", "False"], answer: 0 }
+                          : { type: e.target.value })}
+                      >
+                        <option value="choice">Single choice</option>
+                        <option value="checkboxes">Multiple choice (checkboxes)</option>
+                        <option value="truefalse">True or false</option>
+                        <option value="text">Written answer (admin scored)</option>
+                      </select>
+                    </div>
+                    <div className="mt-3">
                       <label className="block text-xs text-slate-500 mb-1">Question image</label>
                       <div
                         className="rounded-xl border border-dashed border-slate-300 bg-slate-50 p-3 text-sm text-slate-500"
@@ -2648,26 +2981,79 @@ function EditQuizModal({ quiz, onClose, onSave }) {
                         )}
                       </div>
                     </div>
-                    <div className="mt-4">
-                      <label className="block text-xs text-slate-500">Options</label>
-                      {q.options.map((opt, i) => (
-                        <div key={i} className="flex items-center gap-2 mt-1">
-                          <input className={input} value={opt} onChange={(e) => {
-                            const opts = [...q.options]; opts[i] = e.target.value; updateQuestion(idx, { options: opts });
-                          }} />
-                          <label className="text-xs">Correct</label>
-                          <input type="radio" name={`ans-${q.id}`} checked={q.answer === i} onChange={() => updateQuestion(idx, { answer: i })} />
-                          <button className="text-xs text-rose-600" onClick={() => {
-                            const opts = q.options.filter((__, id) => id !== i); const newAns = Math.min(q.answer, Math.max(0, opts.length - 1)); updateQuestion(idx, { options: opts, answer: newAns });
-                          }}>Delete opt</button>
-                        </div>
-                      ))}
-                      <div className="mt-2">
-                        <button className={btnGhost} onClick={() => {
-                          const opts = [...q.options, ""]; updateQuestion(idx, { options: opts });
-                        }}>+ Option</button>
+                    {q.type === "text" ? (
+                      <div className="mt-4">
+                        <label className="block text-xs text-slate-500 mb-1">Reference answer or grading guidance (optional)</label>
+                        <textarea
+                          className={input}
+                          rows={3}
+                          value={q.answerReference || ""}
+                          onChange={(e) => updateQuestion(idx, { answerReference: e.target.value })}
+                          placeholder="Visible to administrators when they review the response"
+                        />
                       </div>
-                    </div>
+                    ) : q.type === "truefalse" ? (
+                      <div className="mt-4">
+                        <label className="block text-xs text-slate-500">Correct answer</label>
+                        {["True", "False"].map((option, optionIndex) => (
+                          <label key={option} className="mt-2 flex items-center gap-2 text-sm text-slate-700">
+                            <input
+                              type="radio"
+                              name={`ans-${q.id}`}
+                              checked={(q.answer ?? 0) === optionIndex}
+                              onChange={() => updateQuestion(idx, { answer: optionIndex, options: ["True", "False"] })}
+                            />
+                            {option}
+                          </label>
+                        ))}
+                      </div>
+                    ) : (
+                      <div className="mt-4">
+                        <label className="block text-xs text-slate-500">
+                          Options · {q.type === "checkboxes" ? "select every correct answer" : "choose the correct answer"}
+                        </label>
+                        {(q.options || []).map((opt, i) => (
+                          <div key={i} className="flex items-center gap-2 mt-1">
+                            <input className={input} value={opt} onChange={(e) => {
+                              const opts = [...(q.options || [])]; opts[i] = e.target.value; updateQuestion(idx, { options: opts });
+                            }} />
+                            <label className="text-xs">Correct</label>
+                            <input
+                              type={q.type === "checkboxes" ? "checkbox" : "radio"}
+                              name={`ans-${q.id}`}
+                              checked={q.type === "checkboxes"
+                                ? (q.correctIndices || []).includes(i)
+                                : (q.answer ?? 0) === i}
+                              onChange={() => {
+                                if (q.type === "checkboxes") {
+                                  const correctIndices = q.correctIndices || [];
+                                  updateQuestion(idx, {
+                                    correctIndices: correctIndices.includes(i)
+                                      ? correctIndices.filter((correctIndex) => correctIndex !== i)
+                                      : [...correctIndices, i],
+                                  });
+                                } else {
+                                  updateQuestion(idx, { answer: i });
+                                }
+                              }}
+                            />
+                            <button className="text-xs text-rose-600" onClick={() => {
+                              const opts = (q.options || []).filter((__, id) => id !== i);
+                              const answer = Math.min(q.answer ?? 0, Math.max(0, opts.length - 1));
+                              const correctIndices = (q.correctIndices || [])
+                                .filter((correctIndex) => correctIndex !== i)
+                                .map((correctIndex) => correctIndex > i ? correctIndex - 1 : correctIndex);
+                              updateQuestion(idx, { options: opts, answer, correctIndices });
+                            }}>Delete option</button>
+                          </div>
+                        ))}
+                        <div className="mt-2">
+                          <button className={btnGhost} onClick={() => {
+                            updateQuestion(idx, { options: [...(q.options || []), ""] });
+                          }}>+ Option</button>
+                        </div>
+                      </div>
+                    )}
                   </div>
                   <div className="flex flex-col gap-2">
                     <button className={btnDanger} onClick={() => removeQuestion(idx)}>Delete Q</button>
@@ -2680,10 +3066,20 @@ function EditQuizModal({ quiz, onClose, onSave }) {
 
         <div className="flex justify-end gap-2 pt-1">
           <button className={btnGhost} onClick={onClose}>Cancel</button>
-          <button className={btnPrimary} onClick={() => onSave({ name: name.trim(), scored, passThreshold, timeLimit, questions })}>
+          <button
+            className={btnPrimary}
+            disabled={hasUnkeyedCheckboxQuestion || questions.length === 0}
+            onClick={() => onSave({ name: name.trim(), scored, passThreshold, timeLimit, questions })}
+          >
             Save quiz
           </button>
         </div>
+        {hasUnkeyedCheckboxQuestion && (
+          <p className="text-right text-xs text-rose-600">Select at least one correct option for every checkbox question.</p>
+        )}
+        {questions.length === 0 && (
+          <p className="text-right text-xs text-rose-600">Add at least one question before saving.</p>
+        )}
       </div>
     </Modal>
   );

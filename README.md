@@ -23,6 +23,21 @@ npm run dev      # start the dev server (prints a localhost URL)
 
 Open the printed URL (usually http://localhost:5173) in your browser.
 
+Administrators can create quizzes with single-choice, checkbox (select all
+that apply), true/false, and written-answer questions. Written responses are held for
+administrator review; marking each written response correct or incorrect
+returns the attempt's score. The admin Accounts page provides account search,
+role management, and person assignments.
+
+Admins can import quiz questions from an `.xlsx` workbook or `.csv` file in
+the Quizzes page. Use **Import Excel template** to download a blank template
+and select the spreadsheet columns: Question Type, Question, Option 1,
+Option 2, Option 3, Correct Answer(s), and Answer Guidance. Enter True or
+False for a true/false answer; use the exact choice text for other choice
+answers (separate checkbox answers with semicolons).
+Imported quizzes open in the quiz editor so questions can be changed and
+photos added before saving.
+
 ## Build for deployment
 
 ```bash

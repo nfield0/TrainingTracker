@@ -86,26 +86,69 @@ export default function QuizPlayer({ site, person, comp, onClose, onSave }) {
   const total = questions.length;
 
   const select = (optIdx) => {
-    setAnswers((a) => ({ ...a, [q.id]: optIdx }));
+    if (q.type === "checkboxes") {
+      setAnswers((current) => {
+        const selected = current[q.id] || [];
+        return {
+          ...current,
+          [q.id]: selected.includes(optIdx)
+            ? selected.filter((selectedIndex) => selectedIndex !== optIdx)
+            : [...selected, optIdx],
+        };
+      });
+    } else {
+      setAnswers((current) => ({ ...current, [q.id]: optIdx }));
+    }
   };
 
   const submit = () => {
-  const detailedAnswers = questions.map((qq) => ({
-    questionId: qq.id,
-    text: qq.text,
-    image: qq.image || "",
-    options: qq.options,
-    correctIndex: qq.answer,
-    selected: answers[qq.id] !== undefined ? answers[qq.id] : null,
-    correct: answers[qq.id] === qq.answer,
-  }));
-  const correct = detailedAnswers.filter((a) => a.correct).length;
-  const score = Math.round((correct / total) * 100);
-  const isoDate = new Date().toISOString().slice(0, 10);
-  const patch = { date: isoDate, score, exited: !!lostFocus, reviewed: false, answers: detailedAnswers };
-  onSave(patch);
-  onClose();
-};
+    const detailedAnswers = questions.map((question) => {
+      const type = question.type || "choice";
+      const base = {
+        questionId: question.id,
+        type,
+        text: question.text,
+        image: question.image || "",
+      };
+
+      if (type === "text") {
+        return {
+          ...base,
+          answerReference: question.answerReference || "",
+          response: answers[question.id] || "",
+          requiresReview: true,
+          correct: null,
+        };
+      }
+
+      const options = type === "truefalse" ? ["True", "False"] : question.options || [];
+      if (type === "checkboxes") {
+        const selected = answers[question.id] || [];
+        const correctIndices = question.correctIndices || [];
+        const isCorrect =
+          correctIndices.length > 0 &&
+          selected.length === correctIndices.length &&
+          selected.every((selectedIndex) => correctIndices.includes(selectedIndex));
+        return { ...base, options, correctIndices, selected, correct: isCorrect };
+      }
+
+      const selected = answers[question.id] ?? null;
+      return {
+        ...base,
+        options,
+        correctIndex: question.answer,
+        selected,
+        correct: selected === question.answer,
+      };
+    });
+    const needsManualReview = detailedAnswers.some((answer) => answer.requiresReview);
+    const correct = detailedAnswers.filter((answer) => answer.correct === true).length;
+    const score = total && !needsManualReview ? Math.round((correct / total) * 100) : null;
+    const isoDate = new Date().toISOString().slice(0, 10);
+    const patch = { date: isoDate, score, exited: !!lostFocus, reviewed: false, answers: detailedAnswers };
+    onSave(patch);
+    onClose();
+  };
 
   const exitEarly = () => {
     const isoDate = new Date().toISOString().slice(0, 10);
@@ -144,16 +187,49 @@ export default function QuizPlayer({ site, person, comp, onClose, onSave }) {
               <img src={q.image} alt={`Question ${index + 1}`} className="max-w-full rounded-xl border border-slate-200" />
             </div>
           )}
-          <div className="space-y-2">
-            {q.options.map((opt, i) => (
-              <button
-                key={i}
-                onClick={() => select(i)}
-                className={`w-full text-left rounded-lg border px-4 py-3 ${answers[q.id] === i ? 'bg-emerald-50 border-emerald-300' : 'bg-white border-slate-200'}`}>
-                {opt}
-              </button>
-            ))}
-          </div>
+          {q.type === "text" ? (
+            <div>
+              <label className="mb-2 block text-sm font-medium text-slate-600" htmlFor={`answer-${q.id}`}>
+                Your answer
+              </label>
+              <textarea
+                id={`answer-${q.id}`}
+                className="min-h-40 w-full rounded-lg border border-slate-300 px-4 py-3 text-sm focus:outline-none focus:ring-2 focus:ring-slate-400"
+                value={answers[q.id] || ""}
+                onChange={(event) => setAnswers((current) => ({ ...current, [q.id]: event.target.value }))}
+                placeholder="Type your answer here"
+              />
+              <p className="mt-1 text-xs text-slate-500">An administrator will review and score this answer.</p>
+            </div>
+          ) : (
+            <div className="space-y-2">
+              {(q.type === "truefalse" ? ["True", "False"] : q.options || []).map((option, optionIndex) => {
+                const checked =
+                  q.type === "checkboxes"
+                    ? (answers[q.id] || []).includes(optionIndex)
+                    : answers[q.id] === optionIndex;
+                return (
+                  <label
+                    key={optionIndex}
+                    className={`flex w-full cursor-pointer items-center gap-3 rounded-lg border px-4 py-3 ${
+                      checked ? "border-emerald-300 bg-emerald-50" : "border-slate-200 bg-white"
+                    }`}
+                  >
+                    <input
+                      type={q.type === "checkboxes" ? "checkbox" : "radio"}
+                      name={`answer-${q.id}`}
+                      checked={checked}
+                      onChange={() => select(optionIndex)}
+                    />
+                    <span>{option}</span>
+                  </label>
+                );
+              })}
+              {q.type === "checkboxes" && (
+                <p className="text-xs text-slate-500">Select all that apply.</p>
+              )}
+            </div>
+          )}
         </div>
       </div>
 
