@@ -12,6 +12,11 @@ const supabaseAnonKey =
   import.meta.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
   "";
 
+export const isPasswordRecoveryRedirect = typeof window !== "undefined" && (
+  new URLSearchParams(window.location.search).get("type") === "recovery" ||
+  new URLSearchParams(window.location.hash.slice(1)).get("type") === "recovery"
+);
+
 export const supabase = supabaseUrl && supabaseAnonKey
   ? createClient(supabaseUrl, supabaseAnonKey)
   : null;

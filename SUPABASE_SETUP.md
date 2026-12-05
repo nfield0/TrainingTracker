@@ -37,3 +37,8 @@ VITE_SUPABASE_ANON_KEY=your-publishable-key
 ```
 
 5. Restart the Vite dev server.
+
+6. In Supabase **Authentication > URL Configuration**, add the app's site URL
+   (for example `https://your-name.github.io/TrainingTracker/`) to **Redirect URLs**
+   and **Site URL**. Supabase password recovery emails will return users to this
+   app so they can enter a new password.

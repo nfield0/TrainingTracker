@@ -1,10 +1,11 @@
 import React, { useState, useEffect, useMemo, useRef, useCallback } from "react";
-import { supabase } from "./lib/supabase.js";
+import { isPasswordRecoveryRedirect, supabase } from "./lib/supabase.js";
 import { applyQuizThreshold, clampThreshold, getQuizPassThreshold } from "./lib/thresholds.js";
 import logoMoffett from "../images/logo-moffett.svg";
 import logoMoffettDark from "../images/logo-moffett-dark.svg";
 import QuizPlayer from "./components/QuizPlayer.jsx";
 import AuthForm from "./components/AuthForm.jsx";
+import TrackingView from "./components/TrackingView.jsx";
 import { downloadQuizTemplate, readQuizSpreadsheet } from "./lib/quizSpreadsheet.js";
 
 /* ───────────────────────── Persistence ─────────────────────────
@@ -85,6 +86,14 @@ const DEFAULT_STAGES = [
   { id: "stage3", name: "Stage 3", color: "#E4B7E5" },
   { id: "stage4", name: "Stage 4", color: "#7030A0" },
   { id: "stage5", name: "Stage 5", color: "#F8CBAD" },
+];
+
+const DEFAULT_TRAINING_MILESTONES = [
+  { id: "onboarding", name: "Stage 1 - Onboarding", durationWeeks: 1 },
+  { id: "basic-support", name: "Stage 2 - Basic Support", durationWeeks: 2 },
+  { id: "supported-ownership", name: "Stage 3 - Supported Ownership", durationWeeks: 3 },
+  { id: "independent", name: "Stage 4 - Independent", durationWeeks: 2 },
+  { id: "ready-for-sign-off", name: "Stage 5 - Ready for Sign off", durationWeeks: 1 },
 ];
 
 const SEED_SITES = [
@@ -168,12 +177,27 @@ function buildSeed() {
       ...COMMON_QUIZZES.map((c) => ({ ...c })),
     ],
   }));
-  const people = SEED_PEOPLE.map(([id, name, trainer]) => ({ id, name, trainer }));
+  const people = SEED_PEOPLE.map(([id, name, trainer]) => ({
+    id,
+    name,
+    trainer,
+    trainingStartDate: "",
+    milestoneCompletions: {},
+  }));
   const records = {};
   SEED_TRAINED.forEach(([s, p, date]) => {
     records[key(s, p, "trained")] = { date, score: null };
   });
-  return { sites, people, records, library: DEFAULT_LIBRARY.map((c) => ({ ...c })), settings: { passThreshold: 80 }, stages: DEFAULT_STAGES.map((s) => ({ ...s })), users: [] };
+  return {
+    sites,
+    people,
+    records,
+    library: DEFAULT_LIBRARY.map((c) => ({ ...c })),
+    settings: { passThreshold: 80 },
+    stages: DEFAULT_STAGES.map((s) => ({ ...s })),
+    milestones: DEFAULT_TRAINING_MILESTONES.map((milestone) => ({ ...milestone })),
+    users: [],
+  };
 }
 
 /* Convert legacy `siteId|personId|compId` records to the new scheme:
@@ -204,6 +228,21 @@ function migrateRecords(s) {
 
 /* Ensure older saved states gain the shared library + defaults. */
 function normalize(s) {
+  if (!Array.isArray(s.milestones) || s.milestones.length === 0) {
+    s.milestones = DEFAULT_TRAINING_MILESTONES.map((milestone) => ({ ...milestone }));
+  } else {
+    s.milestones = s.milestones.map((milestone, index) => ({
+      id: milestone.id || `milestone-${index + 1}`,
+      name: milestone.name || `Stage ${index + 1}`,
+      durationWeeks: Math.max(0, Number(milestone.durationWeeks) || 0),
+    }));
+  }
+  (s.people || []).forEach((person) => {
+    person.trainingStartDate = person.trainingStartDate || "";
+    if (!person.milestoneCompletions || typeof person.milestoneCompletions !== "object") {
+      person.milestoneCompletions = {};
+    }
+  });
   if (!s.settings) s.settings = { passThreshold: 80 };
   migrateRecords(s);
   Object.entries(s.records || {}).forEach(([k, rec]) => {
@@ -387,17 +426,17 @@ function ProgressBar({ value }) {
   );
 }
 
-function Modal({ title, onClose, children, wide }) {
+function Modal({ title, onClose, children, wide, scrollable = false }) {
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4"
+      className={`fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4 ${scrollable ? "overflow-y-auto" : ""}`}
       onClick={onClose}
     >
       <div
-        className={`bg-white rounded-xl shadow-xl border border-slate-200 w-full ${wide ? "max-w-2xl" : "max-w-md"}`}
+        className={`bg-white rounded-xl shadow-xl border border-slate-200 w-full ${wide ? "max-w-2xl" : "max-w-md"} ${scrollable ? "flex max-h-[calc(100vh-2rem)] flex-col overflow-hidden" : ""}`}
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-center justify-between px-5 py-3 border-b border-slate-100">
+        <div className="flex shrink-0 items-center justify-between px-5 py-3 border-b border-slate-100">
           <h3 className="font-semibold text-slate-800">{title}</h3>
           <button
             onClick={onClose}
@@ -407,7 +446,7 @@ function Modal({ title, onClose, children, wide }) {
             ×
           </button>
         </div>
-        <div className="p-5">{children}</div>
+        <div className={`p-5 ${scrollable ? "min-h-0 flex-1 overflow-y-auto" : ""}`}>{children}</div>
       </div>
     </div>
   );
@@ -432,6 +471,8 @@ export default function App() {
   const [authUser, setAuthUser] = useState(null); // { id, email, role }
   const [authError, setAuthError] = useState("");
   const [authChecking, setAuthChecking] = useState(true);
+  const [passwordRecovery, setPasswordRecovery] = useState(isPasswordRecoveryRedirect);
+  const passwordRecoveryPending = useRef(isPasswordRecoveryRedirect);
   const saveTimer = useRef(null);
   const fileInput = useRef(null);
   const isDirty = useRef(false);
@@ -568,6 +609,31 @@ export default function App() {
     await syncAuthUser(data.user, role);
   }, [syncAuthUser]);
 
+  const requestPasswordReset = useCallback(async (email) => {
+    if (!supabase) {
+      throw new Error("Password reset requires Supabase authentication.");
+    }
+    const normalizedEmail = email.trim().toLowerCase();
+    if (!normalizedEmail) throw new Error("Enter your email address.");
+
+    const emailRedirectTo = `${window.location.origin}${import.meta.env.BASE_URL || "/"}`;
+    const { error } = await supabase.auth.resetPasswordForEmail(normalizedEmail, {
+      redirectTo: emailRedirectTo,
+    });
+    if (error) throw error;
+  }, []);
+
+  const updatePassword = useCallback(async (password) => {
+    if (!supabase) throw new Error("Password reset requires Supabase authentication.");
+    if (!password) throw new Error("Enter a new password.");
+
+    const { error } = await supabase.auth.updateUser({ password });
+    if (error) throw error;
+    await supabase.auth.signOut();
+    passwordRecoveryPending.current = false;
+    setPasswordRecovery(false);
+  }, []);
+
   const signOut = useCallback(async () => {
     if (supabase) {
       await supabase.auth.signOut();
@@ -611,10 +677,12 @@ export default function App() {
         return;
       }
 
+      if (passwordRecoveryPending.current) setPasswordRecovery(true);
+
       try {
         const { data } = await supabase.auth.getSession();
         if (!mounted) return;
-        if (data.session?.user) {
+        if (data.session?.user && !passwordRecoveryPending.current) {
           const profileResult = await supabase.from("app_users").select("email, role").eq("id", data.session.user.id).maybeSingle();
           const role = profileResult.data?.role === "admin" ? "admin" : "team";
           await syncAuthUser(data.session.user, role);
@@ -629,8 +697,15 @@ export default function App() {
     initAuth();
 
     const authListener = supabase
-      ? supabase.auth.onAuthStateChange(async (_event, session) => {
+      ? supabase.auth.onAuthStateChange(async (event, session) => {
           if (!mounted) return;
+          if (event === "PASSWORD_RECOVERY") {
+            passwordRecoveryPending.current = true;
+            setPasswordRecovery(true);
+            setAuthUser(null);
+            return;
+          }
+          if (passwordRecoveryPending.current) return;
           if (session?.user) {
             const profileResult = await supabase.from("app_users").select("email, role").eq("id", session.user.id).maybeSingle();
             const role = profileResult.data?.role === "admin" ? "admin" : "team";
@@ -887,8 +962,10 @@ export default function App() {
         <div className="max-w-md w-full bg-white rounded-3xl border border-slate-200 shadow-lg p-8 text-slate-800">
           <div className="mb-6 text-center">
             <img src={logoMoffett} alt="Moffett logo" className="mx-auto mb-4 h-14 w-auto" />
-            <h1 className="text-2xl font-semibold">Sign in or create account</h1>
-            <p className="mt-2 text-sm text-slate-500">Use your work email and password to access the tracker.</p>
+            <h1 className="text-2xl font-semibold">{passwordRecovery ? "Reset your password" : "Sign in or create account"}</h1>
+            <p className="mt-2 text-sm text-slate-500">
+              {passwordRecovery ? "Enter a new password for your account." : "Use your work email and password to access the tracker."}
+            </p>
           </div>
           <AuthForm
             onSignIn={async (email, pass) => {
@@ -907,6 +984,15 @@ export default function App() {
                 setAuthError(e.message || String(e));
               }
             }}
+            onForgotPassword={async (email) => {
+              setAuthError("");
+              await requestPasswordReset(email);
+            }}
+            onUpdatePassword={async (password) => {
+              await updatePassword(password);
+              setAuthError("Password updated. Please sign in.");
+            }}
+            passwordRecovery={passwordRecovery}
           />
           {authError && <p className="text-sm text-rose-600 mt-2">{authError}</p>}
         </div>
@@ -947,6 +1033,7 @@ export default function App() {
             {(
               isAdmin
                 ? [
+                  ["tracking", "Tracking"],
                     ["sites", "Sites"],
                     ["quizzes", "Quizzes"],
                     ["people", "People"],
@@ -954,7 +1041,7 @@ export default function App() {
                     ["stages", "Stages"],
                     ["overview", "Overview"],
                   ]
-                : [["sites", "Sites"]]
+                : [["tracking", "Tracking"], ["sites", "Sites"]]
             ).map(([id, label]) => (
               <button
                 key={id}
@@ -1009,6 +1096,14 @@ export default function App() {
       </header>
 
       <main className="p-5">
+        {view === "tracking" && (
+          <TrackingView
+            state={state}
+            people={visiblePeople}
+            update={update}
+            isAdmin={isAdmin}
+          />
+        )}
         {view === "sites" && (
           <SitesView
             state={state}
@@ -2895,7 +2990,7 @@ function EditQuizModal({ quiz, onClose, onSave }) {
   };
 
   return (
-    <Modal title={`Edit quiz · ${quiz.name}`} onClose={onClose} wide>
+    <Modal title={`Edit quiz · ${quiz.name}`} onClose={onClose} wide scrollable>
       <div className="space-y-4">
         <div>
           <label className="block text-xs font-medium text-slate-500 mb-1">Quiz name</label>
