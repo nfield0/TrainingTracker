@@ -79,3 +79,7 @@ site-training-tracker/
 - Tailwind is compiled at build time (no CDN), so styling works fully offline.
 - The four numeric `min-w-*` steps used by the data tables are declared in
   `tailwind.config.js`.
+
+When Supabase is configured, a failed or missing shared-state read stops
+initialization instead of falling back to local or seed data. This prevents a
+temporary read problem from overwriting the shared tracker.

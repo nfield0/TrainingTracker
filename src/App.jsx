@@ -19,13 +19,9 @@ const STAGE_ONE_QUIZ_QUESTION_SETS = getStageOneQuizQuestionSets(import.meta.env
 const STORAGE_KEY = "moffett-site-training-tracker:v1";
 
 async function loadState() {
-  try {
-    if (typeof window !== "undefined" && window.storage) {
-      const r = await window.storage.get(STORAGE_KEY);
-      if (r && r.value) return JSON.parse(r.value);
-    }
-  } catch (e) {
-    /* fall through to seed */
+  if (typeof window !== "undefined" && window.storage) {
+    const r = await window.storage.get(STORAGE_KEY);
+    if (r && r.value) return JSON.parse(r.value);
   }
   return null;
 }
@@ -470,6 +466,7 @@ const input =
 /* ───────────────────────── Main App ───────────────────────── */
 export default function App() {
   const [state, setState] = useState(null);
+  const [stateLoadError, setStateLoadError] = useState("");
   const stateRef = useRef(state);
   stateRef.current = state;
   const [view, setView] = useState("sites");
@@ -650,6 +647,7 @@ export default function App() {
 
   const applyLoadedState = useCallback((loaded) => {
     const s = normalize(loaded || buildSeed());
+    setStateLoadError("");
     setState((prev) => {
       const prevJson = JSON.stringify(prev);
       const nextJson = JSON.stringify(s);
@@ -669,7 +667,7 @@ export default function App() {
       .catch((error) => {
         console.warn("Failed to load tracker state", error);
         if (!alive) return;
-        applyLoadedState(null);
+        setStateLoadError("Saved tracker data could not be loaded. No default data was loaded or saved. Restore or reconnect the Supabase state before continuing.");
       });
     return () => {
       alive = false;
@@ -747,7 +745,11 @@ export default function App() {
       },
       () => {
         if (isDirty.current) return;
-        loadState().then((loaded) => applyLoadedState(loaded));
+        loadState()
+          .then((loaded) => applyLoadedState(loaded))
+          .catch((error) => {
+            console.warn("Tracker state refresh failed; keeping the last loaded state.", error);
+          });
       }
     );
 
@@ -755,7 +757,11 @@ export default function App() {
 
     const intervalId = window.setInterval(() => {
       if (isDirty.current) return;
-      loadState().then((loaded) => applyLoadedState(loaded));
+      loadState()
+        .then((loaded) => applyLoadedState(loaded))
+        .catch((error) => {
+          console.warn("Tracker state refresh failed; keeping the last loaded state.", error);
+        });
     }, 2000);
 
     return () => {
@@ -1013,8 +1019,8 @@ export default function App() {
 
   if (!state || !stats) {
     return (
-      <div className="flex items-center justify-center h-64 text-slate-400 text-sm">
-        Loading tracker…
+      <div className={`mx-auto mt-12 max-w-xl rounded-xl border p-6 text-sm ${stateLoadError ? "border-rose-200 bg-rose-50 text-rose-800" : "border-slate-200 bg-white text-slate-500"}`} role={stateLoadError ? "alert" : undefined}>
+        {stateLoadError || "Loading tracker…"}
       </div>
     );
   }

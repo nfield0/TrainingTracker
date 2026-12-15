@@ -19,8 +19,8 @@ async function readFromSupabase(key) {
     if (error) throw error;
     return data?.value ? { key, value: data.value, shared: true } : null;
   } catch (error) {
-    console.warn("Supabase read failed, falling back to localStorage", error);
-    return null;
+    console.warn("Supabase read failed", error);
+    throw error;
   }
 }
 
@@ -49,8 +49,11 @@ async function writeToSupabase(key, value) {
 if (typeof window !== "undefined" && !window.storage) {
   window.storage = {
     async get(key) {
-      const supabaseResult = await readFromSupabase(key);
-      if (supabaseResult) return supabaseResult;
+      if (supabase) {
+        const supabaseResult = await readFromSupabase(key);
+        if (supabaseResult) return supabaseResult;
+        throw new Error("No saved tracker state was found in Supabase; local fallback is disabled.");
+      }
 
       const value = localStorage.getItem(key);
       return value === null ? null : { key, value, shared: false };
