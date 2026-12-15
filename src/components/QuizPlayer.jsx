@@ -109,6 +109,7 @@ export default function QuizPlayer({ site, person, comp, onClose, onSave }) {
         type,
         text: question.text,
         image: question.image || "",
+        images: question.images || [],
       };
 
       if (type === "text") {
@@ -116,6 +117,19 @@ export default function QuizPlayer({ site, person, comp, onClose, onSave }) {
           ...base,
           answerReference: question.answerReference || "",
           response: answers[question.id] || "",
+          requiresReview: true,
+          correct: null,
+        };
+      }
+
+      if (type === "manualChoice") {
+        const options = question.options || [];
+        const selected = answers[question.id] ?? null;
+        return {
+          ...base,
+          options,
+          selected,
+          response: selected === null ? "" : options[selected] || "",
           requiresReview: true,
           correct: null,
         };
@@ -182,9 +196,16 @@ export default function QuizPlayer({ site, person, comp, onClose, onSave }) {
             </div>
           </div>
           <div className="mb-4 text-lg font-medium">{q.text}</div>
-          {q.image && (
+          {(q.images?.length > 0 || q.image) && (
             <div className="mb-4">
-              <img src={q.image} alt={`Question ${index + 1}`} className="max-w-full rounded-xl border border-slate-200" />
+              {(q.images?.length ? q.images : [q.image]).map((src, imageIndex) => (
+                <img
+                  key={src}
+                  src={src}
+                  alt={`Question ${index + 1}${q.images?.length > 1 ? ` image ${imageIndex + 1}` : ""}`}
+                  className="mb-2 max-w-full rounded-xl border border-slate-200 last:mb-0"
+                />
+              ))}
             </div>
           )}
           {q.type === "text" ? (
@@ -227,6 +248,9 @@ export default function QuizPlayer({ site, person, comp, onClose, onSave }) {
               })}
               {q.type === "checkboxes" && (
                 <p className="text-xs text-slate-500">Select all that apply.</p>
+              )}
+              {q.type === "manualChoice" && (
+                <p className="text-xs text-slate-500">An administrator will review and score your answer.</p>
               )}
             </div>
           )}

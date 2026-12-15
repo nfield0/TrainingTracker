@@ -7,6 +7,10 @@ import QuizPlayer from "./components/QuizPlayer.jsx";
 import AuthForm from "./components/AuthForm.jsx";
 import TrackingView from "./components/TrackingView.jsx";
 import { downloadQuizTemplate, readQuizSpreadsheet } from "./lib/quizSpreadsheet.js";
+import { applyQuizQuestionMigration } from "./lib/quizQuestionMigration.js";
+import { getStageOneQuizQuestionSets } from "./data/stageOneQuizQuestions.js";
+
+const STAGE_ONE_QUIZ_QUESTION_SETS = getStageOneQuizQuestionSets(import.meta.env.BASE_URL);
 
 /* ───────────────────────── Persistence ─────────────────────────
    Uses the artifact storage API when available, falls back to
@@ -188,7 +192,7 @@ function buildSeed() {
   SEED_TRAINED.forEach(([s, p, date]) => {
     records[key(s, p, "trained")] = { date, score: null };
   });
-  return {
+  const seed = {
     sites,
     people,
     records,
@@ -198,6 +202,8 @@ function buildSeed() {
     milestones: DEFAULT_TRAINING_MILESTONES.map((milestone) => ({ ...milestone })),
     users: [],
   };
+  applyQuizQuestionMigration(seed, STAGE_ONE_QUIZ_QUESTION_SETS);
+  return seed;
 }
 
 /* Convert legacy `siteId|personId|compId` records to the new scheme:
@@ -300,6 +306,7 @@ function normalize(s) {
     }
   });
 
+  applyQuizQuestionMigration(s, STAGE_ONE_QUIZ_QUESTION_SETS);
   return s;
 }
 
@@ -697,7 +704,7 @@ export default function App() {
     initAuth();
 
     const authListener = supabase
-      ? supabase.auth.onAuthStateChange(async (event, session) => {
+      ? supabase.auth.onAuthStateChange((event, session) => {
           if (!mounted) return;
           if (event === "PASSWORD_RECOVERY") {
             passwordRecoveryPending.current = true;
@@ -707,9 +714,13 @@ export default function App() {
           }
           if (passwordRecoveryPending.current) return;
           if (session?.user) {
-            const profileResult = await supabase.from("app_users").select("email, role").eq("id", session.user.id).maybeSingle();
-            const role = profileResult.data?.role === "admin" ? "admin" : "team";
-            await syncAuthUser(session.user, role);
+            window.setTimeout(async () => {
+              if (!mounted || passwordRecoveryPending.current) return;
+              const profileResult = await supabase.from("app_users").select("email, role").eq("id", session.user.id).maybeSingle();
+              if (!mounted || passwordRecoveryPending.current) return;
+              const role = profileResult.data?.role === "admin" ? "admin" : "team";
+              await syncAuthUser(session.user, role);
+            }, 0);
           } else {
             setAuthUser(null);
           }
@@ -1786,7 +1797,13 @@ function QuizReviewModal({ state, edit, threshold, onClose, onSave, onViewHistor
                     {effective === true ? "Correct" : effective === false ? "Incorrect" : "Needs grading"}{isOverridden ? " (overridden)" : ""}
                   </span>
                 </div>
-                {a.image && <img src={a.image} alt="" className="mt-2 max-w-xs rounded-lg border border-slate-200" />}
+                {(a.images?.length > 0 || a.image) && (
+                  <div className="mt-2 flex flex-wrap gap-2">
+                    {(a.images?.length ? a.images : [a.image]).map((src) => (
+                      <img key={src} src={src} alt="" className="max-w-xs rounded-lg border border-slate-200" />
+                    ))}
+                  </div>
+                )}
                 {a.type === "text" ? (
                   <div className="mt-2 space-y-2">
                     <div className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm whitespace-pre-wrap">
@@ -1807,12 +1824,14 @@ function QuizReviewModal({ state, edit, threshold, onClose, onSave, onViewHistor
                         : optionIndex === a.selected;
                       const correct = a.type === "checkboxes"
                         ? (a.correctIndices || []).includes(optionIndex)
-                        : optionIndex === a.correctIndex;
+                        : a.type !== "manualChoice" && optionIndex === a.correctIndex;
                       return (
                         <div
                           key={optionIndex}
                           className={`text-xs rounded px-2 py-1 border ${
-                            correct
+                            a.type === "manualChoice" && selected
+                              ? "border-sky-300 bg-sky-50 text-sky-800"
+                              : correct
                               ? "border-emerald-300 bg-emerald-50 text-emerald-800"
                               : selected
                                 ? "border-rose-300 bg-rose-50 text-rose-800"
@@ -1845,7 +1864,7 @@ function QuizReviewModal({ state, edit, threshold, onClose, onSave, onViewHistor
                   </button>
                   {overrides[i] !== null && overrides[i] !== undefined && (
                     <button className="text-xs text-slate-400 hover:text-slate-600" onClick={() => clearOverride(i)}>
-                      Reset to auto
+                      {a.requiresReview || a.type === "text" ? "Clear grade" : "Reset to auto"}
                     </button>
                   )}
                 </div>
@@ -1867,7 +1886,7 @@ function QuizReviewModal({ state, edit, threshold, onClose, onSave, onViewHistor
       Mark as reviewed
     </label>
     {requiresReview && !reviewComplete && (
-      <span className="text-xs text-amber-700">Grade every written answer to calculate the final score.</span>
+      <span className="text-xs text-amber-700">Grade every answer requiring review to calculate the final score.</span>
     )}
     <button className={btnGhost} onClick={onViewHistory}>History</button>
   </div>
@@ -2984,7 +3003,7 @@ function EditQuizModal({ quiz, onClose, onSave }) {
     if (!file || !file.type.startsWith("image/")) return;
     const reader = new FileReader();
     reader.onload = () => {
-      updateQuestion(idx, { image: String(reader.result) });
+      updateQuestion(idx, { image: String(reader.result), images: [] });
     };
     reader.readAsDataURL(file);
   };
@@ -3036,6 +3055,7 @@ function EditQuizModal({ quiz, onClose, onSave }) {
                       >
                         <option value="choice">Single choice</option>
                         <option value="checkboxes">Multiple choice (checkboxes)</option>
+                        <option value="manualChoice">Single choice (admin reviewed)</option>
                         <option value="truefalse">True or false</option>
                         <option value="text">Written answer (admin scored)</option>
                       </select>
@@ -3051,10 +3071,12 @@ function EditQuizModal({ quiz, onClose, onSave }) {
                           if (file) handleQuestionImage(idx, file);
                         }}
                       >
-                        {q.image ? (
+                        {q.images?.length > 0 || q.image ? (
                           <div className="space-y-3">
-                            <img src={q.image} alt={`Question ${idx + 1}`} className="max-w-full rounded-lg border border-slate-200" />
-                            <button className={btnGhost} onClick={() => updateQuestion(idx, { image: "" })}>
+                            {(q.images?.length ? q.images : [q.image]).map((src) => (
+                              <img key={src} src={src} alt={`Question ${idx + 1}`} className="max-w-full rounded-lg border border-slate-200" />
+                            ))}
+                            <button className={btnGhost} onClick={() => updateQuestion(idx, { image: "", images: [] })}>
                               Remove image
                             </button>
                           </div>
@@ -3105,33 +3127,41 @@ function EditQuizModal({ quiz, onClose, onSave }) {
                     ) : (
                       <div className="mt-4">
                         <label className="block text-xs text-slate-500">
-                          Options · {q.type === "checkboxes" ? "select every correct answer" : "choose the correct answer"}
+                          Options · {q.type === "checkboxes"
+                            ? "select every correct answer"
+                            : q.type === "manualChoice"
+                              ? "administrator will review the answer"
+                              : "choose the correct answer"}
                         </label>
                         {(q.options || []).map((opt, i) => (
                           <div key={i} className="flex items-center gap-2 mt-1">
                             <input className={input} value={opt} onChange={(e) => {
                               const opts = [...(q.options || [])]; opts[i] = e.target.value; updateQuestion(idx, { options: opts });
                             }} />
-                            <label className="text-xs">Correct</label>
-                            <input
-                              type={q.type === "checkboxes" ? "checkbox" : "radio"}
-                              name={`ans-${q.id}`}
-                              checked={q.type === "checkboxes"
-                                ? (q.correctIndices || []).includes(i)
-                                : (q.answer ?? 0) === i}
-                              onChange={() => {
-                                if (q.type === "checkboxes") {
-                                  const correctIndices = q.correctIndices || [];
-                                  updateQuestion(idx, {
-                                    correctIndices: correctIndices.includes(i)
-                                      ? correctIndices.filter((correctIndex) => correctIndex !== i)
-                                      : [...correctIndices, i],
-                                  });
-                                } else {
-                                  updateQuestion(idx, { answer: i });
-                                }
-                              }}
-                            />
+                            {q.type !== "manualChoice" && (
+                              <>
+                                <label className="text-xs">Correct</label>
+                                <input
+                                  type={q.type === "checkboxes" ? "checkbox" : "radio"}
+                                  name={`ans-${q.id}`}
+                                  checked={q.type === "checkboxes"
+                                    ? (q.correctIndices || []).includes(i)
+                                    : (q.answer ?? 0) === i}
+                                  onChange={() => {
+                                    if (q.type === "checkboxes") {
+                                      const correctIndices = q.correctIndices || [];
+                                      updateQuestion(idx, {
+                                        correctIndices: correctIndices.includes(i)
+                                          ? correctIndices.filter((correctIndex) => correctIndex !== i)
+                                          : [...correctIndices, i],
+                                      });
+                                    } else {
+                                      updateQuestion(idx, { answer: i });
+                                    }
+                                  }}
+                                />
+                              </>
+                            )}
                             <button className="text-xs text-rose-600" onClick={() => {
                               const opts = (q.options || []).filter((__, id) => id !== i);
                               const answer = Math.min(q.answer ?? 0, Math.max(0, opts.length - 1));

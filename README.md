@@ -26,8 +26,11 @@ Open the printed URL (usually http://localhost:5173) in your browser.
 Administrators can create quizzes with single-choice, checkbox (select all
 that apply), true/false, and written-answer questions. Written responses are held for
 administrator review; marking each written response correct or incorrect
-returns the attempt's score. The admin Accounts page provides account search,
-role management, and person assignments.
+returns the attempt's score. Single-choice questions without an answer key can
+also be configured for administrator review. The Stage 1 source questions are
+migrated into matching saved quizzes automatically; new manual-review answers
+must be graded before the attempt receives a score. The admin Accounts page
+provides account search, role management, and person assignments.
 
 Admins can import quiz questions from an `.xlsx` workbook or `.csv` file in
 the Quizzes page. Use **Import Excel template** to download a blank template
